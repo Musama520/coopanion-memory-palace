@@ -1,0 +1,26 @@
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Local runtime data, logs, corpus, index & backups
+*.jsonl
+!tests/phase2/fixtures/synthetic/events.jsonl
+*.bak
+*.orig
+index/
+corpus/
+audit/
+outputs/
+logs/
+config/hook-settings.json
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db

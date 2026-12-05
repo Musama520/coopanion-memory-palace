@@ -1,0 +1,824 @@
+diff --git a/src/core/loop.ts b/src/core/loop.ts
+index 3f93aab..b6d1f8b 100644
+--- a/src/core/loop.ts
++++ b/src/core/loop.ts
+@@ -72,6 +72,7 @@ import {
+   toolFailedBadReturn,
+ } from './markers.ts';
+ import { fixPairing, rebuildTail } from './truncate.ts';
++import { applyMemoryPalaceHook } from './memory_palace_hook.ts';
+ 
+ import { estimateTokens, nowIso, prefixFingerprint, renderEventLines } from './util.ts';
+ 
+@@ -1266,16 +1267,21 @@ export class MainLoop {
+       let assistant: ContextRecord[];
+       let incomplete: IncompleteTurnContext | undefined;
+       let meters: TokenMeters | null = null;
+-      const outbound = this.outboundMessages();
++      const nativeOutbound = this.outboundMessages();
++      const requestOutbound = await applyMemoryPalaceHook(nativeOutbound, {
++        log, runId: (this.d.transcript as unknown as { run?: string } | undefined)?.run,
++      });
++      // Opening metrics below also use the actual request view.
++      const outbound = requestOutbound;
+       const sources = this.inputSources();
+-      const usage = { prefixHash: prefixFingerprint(outbound), sources };
++      const usage = { prefixHash: prefixFingerprint(requestOutbound), sources };
+       try {
+         // role 仅用于故障分类，不写入请求体。
+         const llmStart = Date.now();
+         let res: Awaited<ReturnType<typeof llm.respond>>;
+         try {
+-          res = await llm.respond(responseRequest(spec, outbound, schemas), {
+-            context: outbound, nativeSpec: spec, onEvent,
++          res = await llm.respond(responseRequest(spec, requestOutbound, schemas), {
++            context: requestOutbound, nativeSpec: spec, onEvent,
+             role: decl.id,
+             sessionId: this.mainTrack?.id,
+             signal: flight.controller.signal,
+diff --git a/src/core/memory_palace_hook.test.ts b/src/core/memory_palace_hook.test.ts
+new file mode 100644
+index 0000000..dfc501d
+--- /dev/null
++++ b/src/core/memory_palace_hook.test.ts
+@@ -0,0 +1,484 @@
++import assert from 'node:assert/strict';
++import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test, type TestContext } from 'node:test';
++import { functionCall, functionResult, itemText, message, record, type ContextRecord } from '../protocol/open-responses/context.ts';
++import { nativeChatInput } from '../providers/transport/native-input.ts';
++import { applyMemoryPalaceHook } from './memory_palace_hook.ts';
++import { validatePairing } from './truncate.ts';
++import { prefixFingerprint } from './util.ts';
++
++const text = 'Bounded historical evidence.';
++const accepted = {
++  ok: true, fail_open: false, accepted: true, dedup_mode: 'exact_pointers',
++  injected_text: text, injected_chars: text.length,
++};
++
++async function fixture(t: TestContext) {
++  const work = await mkdtemp(join(tmpdir(), 'mp-p2-04-node-'));
++  const config = join(work, 'hook-settings.json');
++  const runtime = join(work, 'phase2', 'runtime');
++  await mkdir(runtime, { recursive: true });
++  const script = join(runtime, 'search_bridge.py');
++  const previous = process.env.MP_P2_HOOK_CONFIG;
++  process.env.MP_P2_HOOK_CONFIG = config;
++  t.after(async () => {
++    if (previous === undefined) delete process.env.MP_P2_HOOK_CONFIG;
++    else process.env.MP_P2_HOOK_CONFIG = previous;
++    // On Windows a killed process can briefly retain its working directory.
++    await rm(work, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 });
++  });
++  return {
++    config,
++    configure: (fields = {}) => writeFile(config, JSON.stringify({
++      enabled: true, repo_root: work, store_root: join(work, 'index'),
++      python_exe: process.env.MP_P2_TEST_PYTHON || 'python',
++      recent_window_turns: 1, prune_chunk_size: 1, always_prune: true, ...fields,
++    })),
++    mock: (python: string) => writeFile(script, python),
++    response: (data: unknown) => writeFile(script, 'print(' + JSON.stringify(JSON.stringify(data)) + ')\n'),
++  };
++}
++
++test('missing, invalid and disabled settings preserve the outbound reference', async t => {
++  const f = await fixture(t);
++  const outbound = [message('system', 'System'), message('user', 'Question')];
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, { runId: 'r-active' }), outbound);
++  await writeFile(f.config, '{');
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, { runId: 'r-active' }), outbound);
++  await f.response(accepted);
++  await f.configure({ enabled: false });
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, { runId: 'r-active' }), outbound);
++  await f.configure({ prune_chunk_size: 0 });
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, { runId: 'r-active' }), outbound);
++  await f.configure({ always_prune: 'true' });
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, { runId: 'r-active' }), outbound);
++  assert.deepEqual(outbound.map(({ item }) => itemText(item)), ['System', 'Question']);
++});
++
++test('enabled without pointers or without a query preserves the outbound reference', async t => {
++  const f = await fixture(t);
++  await f.configure();
++  await f.response(accepted);
++  const noPointers = [message('user', 'Question')];
++  const noQuery = [message('user', 'Synthetic head only', { head: true })];
++  assert.strictEqual(await applyMemoryPalaceHook(noPointers), noPointers);
++  assert.strictEqual(await applyMemoryPalaceHook(noQuery, { runId: 'r-active' }), noQuery);
++});
++
++test('spawn failure, nonzero exit, malformed response, refusal and oversize all fail open', async t => {
++  const f = await fixture(t);
++  const outbound = [message('user', 'Question')];
++  const opts = { runId: 'r-active' };
++  await f.configure({ python_exe: 'p2-04-missing-python-command' });
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, opts), outbound);
++  await f.configure({ max_injection_chars: 120 });
++  await f.mock('raise SystemExit(9)\n');
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, opts), outbound);
++  await f.mock('print("not JSON")\n');
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, opts), outbound);
++  for (const data of [
++    { ...accepted, fail_open: true },
++    { ...accepted, accepted: false },
++    { ...accepted, dedup_mode: 'refused_no_pointers' },
++    { ...accepted, injected_text: 'x'.repeat(121), injected_chars: 120 },
++    { ...accepted, injected_text: '🟢'.repeat(100), injected_chars: 100 },
++    { ...accepted, injected_chars: 121 },
++  ]) {
++    await f.response(data);
++    assert.strictEqual(await applyMemoryPalaceHook(outbound, opts), outbound);
++  }
++});
++
++test('bridge deadline kills a slow child and returns the original outbound', async t => {
++  const f = await fixture(t);
++  await f.configure({ timeout_ms: 50 });
++  await f.mock('import time; time.sleep(4)\n');
++  const outbound = [message('user', 'Question')];
++  const started = performance.now();
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, { runId: 'r-active' }), outbound);
++  assert.ok(performance.now() - started < 3000);
++});
++
++test('replaces completed history and collects exact retained cursors and call IDs', async t => {
++  const f = await fixture(t);
++  await f.configure();
++  const primary = '[12:00] [typed] Mu: What was the last decision?';
++  const earlier = '【QQ私聊 Alice】： #341 Earlier in the same batch';
++  const header = '[2 new events]\n';
++  const frame = functionResult('evf_43', header + earlier + '\n' + primary, { frame: { events: [
++    { cursor: 0, ts: '', type: 'qq.message', source: 'qqbot', start: header.length, chars: earlier.length },
++    { cursor: 43, ts: '', type: 'desktop-pet.message', source: 'desktop-pet',
++      start: header.length + earlier.length + 1, chars: primary.length },
++  ] } });
++  await f.mock([
++    'import json, sys',
++    'request = json.load(sys.stdin)',
++    'assert request["query"] == "What was the last decision?"',
++    'assert request["current_window_cursors"] == ["0", "43"]',
++    'assert request["current_window_call_ids"] == ["evf_43", "kept", "open"]',
++    'assert request["current_run_id"] is None',
++    'print(' + JSON.stringify(JSON.stringify(accepted)) + ')',
++  ].join('\n'));
++  const prefix = [
++    message('system', 'System'), message('developer', 'Persona'),
++    message('user', 'Opening', { head: true }), message('assistant', 'Opening reply', { head: true }),
++  ];
++  const old = [
++    message('user', 'Old turn'), functionCall('drop', 'lookup', '{}'), functionResult('drop', 'old result'),
++    message('assistant', 'x'.repeat(2000)),
++  ];
++  const recent = [
++    functionCall('evf_43', 'external_event_frame', '{}'), frame,
++    functionCall('kept', 'send', '{}'), functionResult('kept', 'sent'), functionCall('open', 'pending', '{}'),
++  ];
++  const outbound = Object.freeze([...prefix, ...old, ...recent]) as unknown as ContextRecord[];
++  const before = structuredClone(outbound);
++  const entries: unknown[][] = [];
++  const result = await applyMemoryPalaceHook(outbound, { log: { emit: (...args) => entries.push(args) } });
++  assert.notStrictEqual(result, outbound);
++  assert.deepEqual(result.slice(0, prefix.length), prefix);
++  assert.deepEqual(result[prefix.length].context, { ephemeral: true });
++  assert.equal(itemText(result[prefix.length].item), text);
++  assert.deepEqual(result.slice(-recent.length), recent);
++  for (const [index, entry] of recent.entries()) assert.strictEqual(result[prefix.length + 1 + index], entry);
++  assert.deepEqual(outbound, before);
++  assert.ok(JSON.stringify(result).length < JSON.stringify(outbound).length);
++  assert.equal(entries.length, 1);
++  assert.deepEqual(entries[0], ['debug', 'Memory Palace context applied', {
++    event: 'memory_palace_hook', data: { dedupMode: 'exact_pointers', injectedChars: text.length, prunedRecords: old.length },
++  }]);
++});
++
++test('moves the cut before a pair crossing the requested window and keeps older unmatched records', async t => {
++  const f = await fixture(t);
++  await f.configure();
++  await f.response(accepted);
++  const prefix = [message('system', 'System')];
++  const old = [message('user', 'Old turn'), message('assistant', 'Old response')];
++  const recent = [
++    message('user', 'Previous'), functionCall('crossing', 'lookup', '{}'),
++    message('user', 'Current'), functionResult('crossing', 'Retained output'),
++  ];
++  for (const protectedRecords of [recent, [recent[0], functionResult('orphan', 'Orphan'), ...recent.slice(1)]]) {
++    const result = await applyMemoryPalaceHook([...prefix, ...old, ...protectedRecords]);
++    assert.deepEqual(result.slice(2), protectedRecords);
++    assert.deepEqual(result[1].context, { ephemeral: true });
++  }
++});
++
++test('inserts before the current user without history, strips QQ and rechecks the switch', async t => {
++  const f = await fixture(t);
++  await f.configure();
++  const fallback = { ...accepted, dedup_mode: 'run_fallback' };
++  await f.mock([
++    'import json, sys',
++    'request = json.load(sys.stdin)',
++    'assert request["query"] == "What changed?"',
++    'assert request["current_run_id"] == "r-active"',
++    'assert request["current_window_call_ids"] == []',
++    'print(' + JSON.stringify(JSON.stringify(fallback)) + ')',
++  ].join('\n'));
++  const outbound = [message('system', 'System'), message('user', '【QQ私聊 Alice】： #341 What changed?')];
++  const result = await applyMemoryPalaceHook(outbound, { runId: 'r-active' });
++  assert.equal(result.length, 3);
++  assert.strictEqual(result[0], outbound[0]);
++  assert.deepEqual(result[1].context, { ephemeral: true });
++  assert.equal(itemText(result[1].item), text);
++  assert.strictEqual(result[2], outbound[1]);
++
++  await f.configure({ enabled: false });
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, { runId: 'r-active' }), outbound);
++});
++
++test('skips trailing snapshot and non-chat events in an event frame to extract the user query', async t => {
++  const f = await fixture(t);
++  await f.configure();
++  const touch = '[20:58] [touch] Alice dragged the pet';
++  const qq = '【QQ私聊 21:05 Alice(QQ:100001)】：#342 What was the previous note?';
++  const gaming = '- Not currently playing a game.\n- Snapshot status only.';
++  const header = '[3 new events]\n';
++  const qqStart = header.length + touch.length + 1;
++  const gamingStart = qqStart + qq.length + 1;
++  const frame = functionResult('evf_568', `${header}${touch}\n${qq}\n${gaming}`, {
++    frame: {
++      events: [
++        { cursor: 21334, ts: '', type: 'desktop-pet.touch', source: 'desktop-pet', start: header.length, chars: touch.length },
++        { cursor: 21335, ts: '', type: 'qq.message', source: 'qqbot', start: qqStart, chars: qq.length },
++        { cursor: 21336, ts: '', type: 'gaming.observation', source: 'gaming', tags: ['snapshot'], start: gamingStart, chars: gaming.length },
++      ],
++    },
++  });
++  await f.mock([
++    'import json, sys',
++    'request = json.load(sys.stdin)',
++    'assert request["query"] == "What was the previous note?", request["query"]',
++    'assert request["current_window_cursors"] == ["21334", "21335", "21336"]',
++    'print(' + JSON.stringify(JSON.stringify(accepted)) + ')',
++  ].join('\n'));
++  const prefix = [message('system', 'System')];
++  const old = [message('user', 'Old turn'), message('assistant', 'Old reply')];
++  const recent = [
++    message('user', '[system] 3 new events, 2026-12-05 Sat 20:58-21:05.'),
++    functionCall('evf_568', 'external_event_frame', '{}'),
++    frame,
++  ];
++  const result = await applyMemoryPalaceHook([...prefix, ...old, ...recent], { runId: 'r-active' });
++  assert.deepEqual(result.slice(0, prefix.length), prefix);
++  assert.deepEqual(result[prefix.length].context, { ephemeral: true });
++  assert.equal(itemText(result[prefix.length].item), text);
++  assert.deepEqual(result.slice(prefix.length + 1), recent);
++});
++
++test('fails open without invoking bridge when the latest event frame has only non-chat events', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 2, prune_chunk_size: 6, always_prune: true });
++  await f.mock('raise SystemExit("bridge must not run for snapshot-only frames")\n');
++  const oldQq = '【QQ私聊 21:05 Alice】：#341 What was the previous note?';
++  const oldHeader = '[1 new event]\n';
++  const oldFrame = functionResult('evf_old', oldHeader + oldQq, {
++    frame: {
++      events: [{ cursor: 10, ts: '', type: 'qq.message', source: 'qqbot', start: oldHeader.length, chars: oldQq.length }],
++    },
++  });
++  const gaming = '- Not currently playing a game.';
++  const newHeader = '[1 new event]\n';
++  const newFrame = functionResult('evf_new', newHeader + gaming, {
++    frame: {
++      events: [{ cursor: 11, ts: '', type: 'gaming.observation', source: 'gaming', tags: ['snapshot'], start: newHeader.length, chars: gaming.length }],
++    },
++  });
++  const outbound = [
++    message('system', 'System'),
++    message('user', 'Earlier'),
++    message('assistant', 'Earlier reply'),
++    functionCall('evf_old', 'external_event_frame', '{}'),
++    oldFrame,
++    message('assistant', 'Replied'),
++    message('user', '[system] 1 new event'),
++    functionCall('evf_new', 'external_event_frame', '{}'),
++    newFrame,
++  ];
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, { runId: 'r-active' }), outbound);
++});
++
++function buildChatTurn(index: number, opts: { withReply?: boolean; snapshotOnly?: boolean; withToolContinuation?: boolean } = {}): ContextRecord[] {
++  const { withReply = true, snapshotOnly = false, withToolContinuation = false } = opts;
++  const cursor = 1000 + index;
++  const evfId = `evf_${cursor}`;
++  const header = '[1 new event]\n';
++  const body = snapshotOnly
++    ? '- Not currently playing a game.'
++    : `【QQ私聊 21:${String(index % 60).padStart(2, '0')} Alice】：#${index} Question turn ${index}?`;
++  const frame = functionResult(evfId, header + body, {
++    frame: {
++      events: [snapshotOnly
++        ? { cursor, ts: '', type: 'gaming.observation', source: 'gaming', tags: ['snapshot'], start: header.length, chars: body.length }
++        : { cursor, ts: '', type: 'qq.message', source: 'qqbot', start: header.length, chars: body.length }],
++    },
++  });
++  const records: ContextRecord[] = [
++    message('user', `[system] 1 new event, turn ${index}`),
++    functionCall(evfId, 'external_event_frame', '{}'),
++    frame,
++  ];
++  if (withToolContinuation) {
++    const toolId = `call_grep_${index}`;
++    records.push(
++      functionCall(toolId, 'grep_files', '{}'),
++      functionResult(toolId, `grep output ${index}`),
++    );
++  }
++  if (withReply) {
++    const sendId = `call_send_${index}`;
++    records.push(
++      functionCall(sendId, 'qq_send', '{}'),
++      functionResult(sendId, `sent reply ${index}`),
++    );
++  }
++  return records;
++}
++
++test('postfix injection places RAG memory after retained turns and before the latest event frame without breaking tool pairs', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6, always_prune: true });
++  await f.mock([
++    'import json, sys',
++    'request = json.load(sys.stdin)',
++    'assert request["query"] == "Question turn 16?", request["query"]',
++    '# Retained window covers turns 6..16 (11 turns -> cursors 1006..1016)',
++    'assert request["current_window_cursors"] == [str(1000 + i) for i in range(6, 17)], request["current_window_cursors"]',
++    'print(' + JSON.stringify(JSON.stringify(accepted)) + ')',
++  ].join('\n'));
++  const prefix = [
++    message('system', 'System prompt'),
++    message('developer', 'Persona instructions'),
++    message('user', 'Opening', { head: true }),
++    message('assistant', 'Opening reply', { head: true }),
++  ];
++  const completedTurns = Array.from({ length: 16 }, (_, i) => buildChatTurn(i));
++  const latestTurn = buildChatTurn(16, { withReply: false, withToolContinuation: true });
++  const outbound = Object.freeze([
++    ...prefix,
++    ...completedTurns.flat(),
++    ...latestTurn,
++  ]) as unknown as ContextRecord[];
++  const snapshot = structuredClone(outbound);
++
++  const result = await applyMemoryPalaceHook(outbound, { runId: 'r-active' });
++  assert.deepEqual(outbound, snapshot);
++  assert.deepEqual(validatePairing(result), []);
++  // 校验转换到 OpenAI Chat Completions 角色序列后，所有 tool_calls 与 tool 完整成对、ephemeral user 紧跟上一轮 tool 后且在最新一轮 user 前
++  const chatMessages = nativeChatInput({ model: 'test-model' }, { context: result });
++  const ragIdx = chatMessages.findIndex(m => m.role === 'user' && m.content === text);
++  assert.ok(ragIdx > 0, 'RAG user message must appear in nativeChatInput');
++  assert.equal(chatMessages[ragIdx - 1].role, 'tool');
++  assert.equal(chatMessages[ragIdx + 1].role, 'user');
++  assert.equal(chatMessages[ragIdx + 1].content, '[system] 1 new event, turn 16');
++
++  // 17 轮 -> 裁掉最老 6 轮（0..5），保留 turns 6..15，后置注入 RAG，最后接最新一轮（turn 16）
++  const expectedPrefix = [...prefix, ...completedTurns.slice(6).flat()];
++  assert.deepEqual(result.slice(0, expectedPrefix.length), expectedPrefix);
++  const injected = result[expectedPrefix.length];
++  assert.deepEqual(injected.context, { ephemeral: true });
++  assert.equal(injected.item.type, 'message');
++  assert.equal(injected.item.role, 'user');
++  assert.equal(itemText(injected.item), text);
++  assert.deepEqual(result.slice(expectedPrefix.length + 1), latestTurn);
++
++  // 同轮包含 reasoning + 工具续调时，后置注入仍位于最新一轮起点之前，不割裂 reasoning 与 tool call
++  const reasoning = record(
++    { type: 'reasoning', id: 'rs_1', summary: [], content: [{ type: 'reasoning_text', text: 'thinking' }] },
++    { responseId: 'resp_16' },
++  );
++  const withReasoning = [...prefix, ...completedTurns.flat(), ...latestTurn.slice(0, 3), reasoning, ...latestTurn.slice(3)];
++  const resultWithReasoning = await applyMemoryPalaceHook(withReasoning, { runId: 'r-active' });
++  assert.deepEqual(validatePairing(resultWithReasoning), []);
++  assert.deepEqual(resultWithReasoning.slice(0, expectedPrefix.length), expectedPrefix);
++  assert.equal(itemText(resultWithReasoning[expectedPrefix.length].item), text);
++  assert.strictEqual(resultWithReasoning[expectedPrefix.length + 4], reasoning);
++});
++
++test('chunked pruning keeps retained prefix byte-identical across 6 consecutive turns even when RAG hits vary or miss', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6, always_prune: true });
++  // 模拟偶数轮命中不同 RAG 文本，奇数轮未命中（闲聊）
++  await f.mock([
++    'import json, sys',
++    'req = json.load(sys.stdin)',
++    'q = req["query"]',
++    'turn = int(q.split()[-1].rstrip("?"))',
++    'if turn % 2 == 0:',
++    '    txt = f"Distinct historical memory recalled for turn {turn}."',
++    '    print(json.dumps({"ok": True, "fail_open": False, "accepted": True, "dedup_mode": "exact_pointers", "injected_text": txt, "injected_chars": len(txt)}))',
++    'else:',
++    '    print(json.dumps({"ok": True, "fail_open": True, "accepted": False, "dedup_mode": "exact_pointers", "injected_text": "", "injected_chars": 0, "reason": "below_relevance_threshold"}))',
++  ].join('\n'));
++
++  const prefix = [message('system', 'System prompt'), message('user', 'Opening', { head: true })];
++  const allTurns = Array.from({ length: 22 }, (_, i) => buildChatTurn(i));
++  const serialize = (records: readonly ContextRecord[]) => records.map(({ item }) => {
++    const { id: _id, ...wire } = item;
++    return JSON.stringify(wire);
++  });
++
++  const fingerprints = new Map<number, string>();
++  const stablePrefixes = new Map<number, string[]>();
++
++  for (let total = 10; total <= 22; total++) {
++    const outbound = [
++      ...prefix,
++      ...allTurns.slice(0, total - 1).flat(),
++      ...buildChatTurn(total - 1, { withReply: false }),
++    ];
++    const result = await applyMemoryPalaceHook(outbound, { runId: 'r-active' });
++    assert.deepEqual(validatePairing(result), []);
++    fingerprints.set(total, prefixFingerprint(result));
++    // 提取最新一轮（及可选 ephemeral RAG）之前的完整稳定历史前缀
++    const latestStart = result.findIndex(r => r.item.type === 'message' && itemText(r.item) === `[system] 1 new event, turn ${total - 1}`);
++    assert.ok(latestStart > 0);
++    const beforeLatest = result[latestStart - 1]?.context.ephemeral ? result.slice(0, latestStart - 1) : result.slice(0, latestStart);
++    stablePrefixes.set(total, serialize(beforeLatest));
++
++    const expectedDropTurns = total < 16 ? 0 : total < 22 ? 6 : 12;
++    const expectedFirstKept = `[system] 1 new event, turn ${expectedDropTurns}`;
++    assert.equal(itemText(result[prefix.length].item), expectedFirstKept);
++  }
++
++  // 第 16~21 轮（连续 6 轮）：prefixHash 完全锁死，且每轮保留的历史前缀严格字节级向前兼容（包含上一轮全部前缀）
++  const expectedHash = fingerprints.get(16);
++  for (let total = 16; total <= 21; total++) {
++    assert.equal(fingerprints.get(total), expectedHash, `prefixHash drifted at total=${total}`);
++  }
++  for (let total = 17; total <= 21; total++) {
++    const prev = stablePrefixes.get(total - 1)!;
++    const curr = stablePrefixes.get(total)!;
++    assert.deepEqual(curr.slice(0, prev.length), prev, `retained prefix diverged between ${total - 1} and ${total}`);
++  }
++  // 第 22 轮推进下一个分块台阶，prefixHash 同步切换
++  assert.notEqual(fingerprints.get(22), expectedHash);
++});
++
++test('always_prune toggles chunked pruning for RAG misses and snapshot frames with zero Python spawn on non-chat frames', async t => {
++  const f = await fixture(t);
++  const prefix = [message('system', 'System prompt')];
++  const baseTurns = Array.from({ length: 16 }, (_, i) => buildChatTurn(i));
++  const chatMissOutbound = [...prefix, ...baseTurns.flat(), ...buildChatTurn(16, { withReply: false })];
++  const snapshotOutbound = [...prefix, ...baseTurns.flat(), ...buildChatTurn(16, { withReply: false, snapshotOnly: true })];
++
++  // 1) 普通闲聊未命中 RAG：always_prune=true 执行分块裁剪且不注入；always_prune=false 回退返回原引用
++  await f.response({ ok: true, fail_open: true, accepted: false, dedup_mode: 'exact_pointers', injected_text: '', injected_chars: 0 });
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6, always_prune: true });
++  const prunedLogs: unknown[][] = [];
++  const prunedChat = await applyMemoryPalaceHook(chatMissOutbound, {
++    runId: 'r-active',
++    log: { emit: (...args) => prunedLogs.push(args) },
++  });
++  const expectedChat = [...prefix, ...baseTurns.slice(6).flat(), ...buildChatTurn(16, { withReply: false })];
++  assert.deepEqual(prunedChat.map(({ item }) => item.type === 'message' ? itemText(item) : item.type),
++    expectedChat.map(({ item }) => item.type === 'message' ? itemText(item) : item.type));
++  assert.equal(prunedChat.some(r => r.context.ephemeral), false);
++  assert.deepEqual(validatePairing(prunedChat), []);
++  assert.equal(prunedLogs.length, 1);
++
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6, always_prune: false });
++  assert.strictEqual(await applyMemoryPalaceHook(chatMissOutbound, { runId: 'r-active' }), chatMissOutbound);
++
++  // 2) 非对话/快照帧：绝不拉起 Python，且受 always_prune 开关控制
++  await f.mock('raise SystemExit("bridge must never spawn for non-chat snapshot frames")\n');
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6, always_prune: true });
++  const prunedSnap = await applyMemoryPalaceHook(snapshotOutbound, { runId: 'r-active' });
++  assert.equal(prunedSnap.some(r => r.context.ephemeral), false);
++  assert.equal(itemText(prunedSnap[prefix.length].item), '[system] 1 new event, turn 6');
++  assert.deepEqual(validatePairing(prunedSnap), []);
++  assert.equal(prefixFingerprint(prunedSnap), prefixFingerprint(prunedChat));
++
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6, always_prune: false });
++  assert.strictEqual(await applyMemoryPalaceHook(snapshotOutbound, { runId: 'r-active' }), snapshotOutbound);
++
++  // 3) enabled=false 时即使 always_prune=true 也完全不裁剪
++  await f.configure({ enabled: false, recent_window_turns: 10, prune_chunk_size: 6, always_prune: true });
++  assert.strictEqual(await applyMemoryPalaceHook(snapshotOutbound, { runId: 'r-active' }), snapshotOutbound);
++});
++
++test('chunked pruning never cuts across a tool call pair crossing the chunk boundary', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 2, prune_chunk_size: 2, always_prune: true });
++  await f.response(accepted);
++  const prefix = [message('system', 'System')];
++  // 构造 4 轮（总轮数 >= 2 + 2 = 4，目标裁 2 轮即 turn 0..1），但 turn 1 发起的工具调用在 turn 2 才返回！
++  const turn0 = [message('user', 'Turn 0'), message('assistant', 'Reply 0')];
++  const turn1 = [message('user', 'Turn 1'), functionCall('cross_chunk', 'lookup', '{}')];
++  const turn2 = [message('user', 'Turn 2'), functionResult('cross_chunk', 'result'), message('assistant', 'Reply 2')];
++  const turn3 = [message('user', 'Turn 3')];
++  const outbound = [...prefix, ...turn0, ...turn1, ...turn2, ...turn3];
++
++  const result = await applyMemoryPalaceHook(outbound, { runId: 'r-active' });
++  // turn 2 起点位于 cross_chunk 内部（unsafe），因此裁剪只能停在 turn 1 之前（只裁掉 turn 0）
++  // 并且后置注入点位于 turn 3 之前（safe），cross_chunk 完整保留！
++  assert.deepEqual(result.slice(0, 1), prefix);
++  assert.deepEqual(result.slice(1, 1 + turn1.length + turn2.length), [...turn1, ...turn2]);
++  assert.deepEqual(result[1 + turn1.length + turn2.length].context, { ephemeral: true });
++  assert.deepEqual(result.slice(1 + turn1.length + turn2.length + 1), turn3);
++});
+diff --git a/src/core/memory_palace_hook.ts b/src/core/memory_palace_hook.ts
+new file mode 100644
+index 0000000..8762caa
+--- /dev/null
++++ b/src/core/memory_palace_hook.ts
+@@ -0,0 +1,290 @@
++import { spawn } from 'node:child_process';
++import { readFile } from 'node:fs/promises';
++import { join } from 'node:path';
++import { itemText, message, type ContextRecord } from '../protocol/open-responses/context.ts';
++import { EVENT_FRAME_HEADER_RE } from './markers.ts';
++import type { Logger } from './types.ts';
++
++const EVENT_FRAME = 'external_event_frame';
++const QQ_ENVELOPE = /^【QQ私聊(?:[ \t][^】\r\n]*)?】[ \t]*[：:][ \t]*(?:#[0-9]+(?=\s|$)[ \t]*)?/;
++const TYPED_ENVELOPE = /^\[[^\]\r\n]*\][ \t]*\[typed\][ \t]+[^:：\r\n]+[:：][ \t]?/;
++// 仅从真实用户对话事件中提取检索 query，避免被帧尾的 gaming.observation 等快照/系统事件截胡。
++const CHAT_EVENT_TYPES = new Set([
++  'qq.message', 'desktop-pet.message', 'wechat.message', 'desktop-pet.answer', 'console.message',
++]);
++
++interface HookSettings {
++  enabled: boolean;
++  max_injection_chars: number;
++  recent_window_turns: number;
++  prune_chunk_size: number;
++  always_prune: boolean;
++  relevance_threshold: number;
++  top_k: number;
++  timeout_ms: number;
++  python_exe: string;
++  repo_root: string;
++  store_root: string;
++  corpus_messages_path?: string;
++}
++
++interface BridgeResult {
++  ok?: boolean;
++  fail_open?: boolean;
++  accepted?: boolean;
++  dedup_mode?: string;
++  injected_text?: string;
++  injected_chars?: number;
++}
++
++interface HookOptions {
++  log?: Pick<Logger, 'emit'>;
++  runId?: string;
++}
++
++function readSettings(raw: unknown): HookSettings | null {
++  if (!raw || typeof raw !== 'object' || (raw as Partial<HookSettings>).enabled !== true) return null;
++  const settings = {
++    max_injection_chars: 1500, recent_window_turns: 10, prune_chunk_size: 6, always_prune: true,
++    relevance_threshold: 6, top_k: 3, timeout_ms: 1500, python_exe: 'python', ...raw,
++  } as HookSettings;
++  const integers = [
++    settings.max_injection_chars, settings.recent_window_turns,
++    settings.prune_chunk_size, settings.top_k, settings.timeout_ms,
++  ];
++  if (!integers.every(n => Number.isSafeInteger(n) && n > 0)
++      || typeof settings.always_prune !== 'boolean'
++      || settings.max_injection_chars < 120 || settings.timeout_ms > 2_147_483_647
++      || !Number.isFinite(settings.relevance_threshold) || settings.relevance_threshold < 0
++      || ![settings.python_exe, settings.repo_root, settings.store_root].every(
++        value => typeof value === 'string' && value.trim().length > 0,
++      )) return null;
++  return settings;
++}
++
++function replacementBounds(records: readonly ContextRecord[], recentTurns: number, chunkSize: number) {
++  let prefixEnd = 0;
++  let uncertainStart = records.length;
++  const tools = new Map<string, { index: number; kind: string }[]>();
++  const eventIds = new Set<string>();
++  for (const [index, { item, context }] of records.entries()) {
++    const role = item.type === 'message' ? item.role : undefined;
++    if (context.head === true || role === 'system' || role === 'developer') prefixEnd = index + 1;
++    const status = 'status' in item ? item.status : undefined;
++    if ([status, context.responseStatus].some(value => value != null && value !== 'completed')) {
++      uncertainStart = Math.min(uncertainStart, index);
++    }
++    if (item.type !== 'function_call' && item.type !== 'function_call_output') continue;
++    if (!item.call_id) {
++      uncertainStart = Math.min(uncertainStart, index);
++      continue;
++    }
++    const group = tools.get(item.call_id) ?? [];
++    group.push({ index, kind: item.type });
++    tools.set(item.call_id, group);
++    if (item.type === 'function_call' && item.name === EVENT_FRAME) eventIds.add(item.call_id);
++  }
++
++  // A cut between a call and its output would split the pair.
++  const crossings = new Array<number>(records.length + 1).fill(0);
++  for (const group of tools.values()) {
++    const first = group[0].index;
++    crossings[first + 1]++;
++    crossings[group[group.length - 1].index + 1]--;
++    if (group.length !== 2 || group[0].kind !== 'function_call' || group[1].kind !== 'function_call_output') {
++      uncertainStart = Math.min(uncertainStart, first);
++    }
++  }
++
++  const starts: { index: number; safe: boolean }[] = [];
++  let openCrossings = 0;
++  let hasResponse = true;
++  let prevResponseId: string | undefined;
++  for (const [index, { item, context }] of records.entries()) {
++    openCrossings += crossings[index];
++    const role = item.type === 'message' ? item.role : undefined;
++    const responseId = context.responseId;
++    const sameResponse = responseId !== undefined && responseId === prevResponseId;
++    prevResponseId = responseId;
++    if (context.head === true || context.ephemeral === true || role === 'system' || role === 'developer') continue;
++    const isInput = role === 'user'
++      || ((item.type === 'function_call' || item.type === 'function_call_output') && eventIds.has(item.call_id))
++      || (item.type === 'function_call_output' && Boolean(context.frame?.events.length));
++    if (isInput && hasResponse) starts.push({ index, safe: openCrossings === 0 && !sameResponse });
++    hasResponse = !isInput;
++  }
++  const postPrefix = starts.filter(({ index }) => index >= prefixEnd);
++  if (!postPrefix.length) return null;
++  const safeStarts = postPrefix.filter(({ safe }) => safe);
++  if (!safeStarts.length) return null;
++  // 按 prune_chunk_size 台阶推进裁剪起点，确保连续多轮内保留前缀字节级一致。
++  const dropTurns = Math.floor(Math.max(0, postPrefix.length - recentTurns) / chunkSize) * chunkSize;
++  const limit = Math.min(postPrefix[dropTurns].index, uncertainStart);
++  const safeCuts = safeStarts.filter(({ index }) => index <= limit);
++  if (!safeCuts.length) return null;
++  return {
++    start: safeCuts[0].index,
++    end: safeCuts[safeCuts.length - 1].index,
++    insertAt: safeStarts[safeStarts.length - 1].index,
++    eventIds,
++  };
++}
++
++function cleanQuery(text: string): string {
++  return text.trim().replace(QQ_ENVELOPE, '').replace(TYPED_ENVELOPE, '').trim();
++}
++
++function isChatEvent(event: { type?: string; tags?: readonly string[] }): boolean {
++  if (event.tags?.includes('snapshot')) return false;
++  return typeof event.type === 'string' && CHAT_EVENT_TYPES.has(event.type);
++}
++
++function newestQuery(records: readonly ContextRecord[], eventIds: ReadonlySet<string>): string {
++  for (let index = records.length - 1; index >= 0; index--) {
++    const { item, context } = records[index];
++    if (context.head || context.ephemeral) continue;
++    if (item.type === 'message' && item.role === 'user') {
++      const query = cleanQuery(itemText(item));
++      if (query) return query;
++    }
++    if (item.type !== 'function_call_output' || !(eventIds.has(item.call_id) || context.frame?.events.length)) continue;
++    const text = itemText(item);
++    const events = context.frame?.events;
++    if (events?.length) {
++      for (let eventIndex = events.length - 1; eventIndex >= 0; eventIndex--) {
++        const event = events[eventIndex];
++        if (!isChatEvent(event)) continue;
++        const { start, chars } = event;
++        if (!Number.isInteger(start) || !Number.isInteger(chars) || start < 0 || chars < 1 || start + chars > text.length) continue;
++        const query = cleanQuery(text.slice(start, start + chars));
++        if (query) return query;
++      }
++      // 最新事件帧仅包含快照或非对话系统事件，本轮跳过历史检索并保持 fail-open。
++      return '';
++    }
++    const query = cleanQuery(text.replace(EVENT_FRAME_HEADER_RE, ''));
++    if (query) return query;
++  }
++  return '';
++}
++
++function sourcePointers(records: readonly ContextRecord[]) {
++  const cursors = new Set<string>();
++  const callIds = new Set<string>();
++  for (const { item, context } of records) {
++    for (const event of context.frame?.events ?? []) {
++      const cursor: unknown = event.cursor;
++      if (typeof cursor === 'string' && cursor.trim()) cursors.add(cursor.trim());
++      if (typeof cursor === 'number' && Number.isSafeInteger(cursor)) cursors.add(String(cursor));
++    }
++    if ('call_id' in item && typeof item.call_id === 'string' && item.call_id.trim()) {
++      callIds.add(item.call_id.trim());
++    }
++  }
++  return { current_window_cursors: [...cursors], current_window_call_ids: [...callIds] };
++}
++
++function runBridge(settings: HookSettings, request: object): Promise<BridgeResult | null> {
++  return new Promise(resolve => {
++    const child = spawn(settings.python_exe, ['-B', join(settings.repo_root, 'phase2', 'runtime', 'search_bridge.py')], {
++      cwd: settings.repo_root,
++      shell: false,
++      windowsHide: true,
++      stdio: ['pipe', 'pipe', 'ignore'],
++    });
++    const chunks: Buffer[] = [];
++    let byteCount = 0;
++    let settled = false;
++    const finish = (value: BridgeResult | null) => {
++      if (settled) return;
++      settled = true;
++      clearTimeout(timer);
++      resolve(value);
++    };
++    const stop = () => {
++      child.kill('SIGKILL');
++      child.stdin.destroy();
++      child.stdout.destroy();
++      finish(null);
++    };
++    const timer = setTimeout(stop, settings.timeout_ms);
++    child.on('error', () => finish(null));
++    child.stdin.on('error', stop);
++    child.stdout.on('error', stop);
++    child.stdout.on('data', (chunk: Buffer) => {
++      byteCount += chunk.length;
++      if (byteCount > Math.max(65_536, settings.max_injection_chars * 16)) stop();
++      else chunks.push(chunk);
++    });
++    child.on('close', code => {
++      if (code !== 0 || settled) {
++        finish(null);
++        return;
++      }
++      try {
++        finish(JSON.parse(Buffer.concat(chunks).toString('utf8')) as BridgeResult | null);
++      } catch {
++        finish(null);
++      }
++    });
++    child.stdin.end(JSON.stringify(request), 'utf8');
++  });
++}
++
++export async function applyMemoryPalaceHook(
++  outbound: ContextRecord[], { log, runId }: HookOptions = {},
++): Promise<ContextRecord[]> {
++  const configPath = process.env.MP_P2_HOOK_CONFIG
++    || join(process.env.LOCALAPPDATA || '', 'Memory-Palace-Lite', 'phase2', 'config', 'hook-settings.json');
++  try {
++    const raw = await readFile(configPath, 'utf8');
++    const settings = readSettings(JSON.parse(raw.replace(/^\uFEFF/, '')));
++    if (!settings) return outbound;
++    const bounds = replacementBounds(outbound, settings.recent_window_turns, settings.prune_chunk_size);
++    if (!bounds) return outbound;
++
++    const prunedRecords = bounds.end - bounds.start;
++    const pruneOnly = (): ContextRecord[] => {
++      if (!settings.always_prune || prunedRecords <= 0) return outbound;
++      const request = [...outbound.slice(0, bounds.start), ...outbound.slice(bounds.end)];
++      log?.emit?.('debug', 'Memory Palace context pruned', {
++        event: 'memory_palace_hook',
++        data: { dedupMode: null, injectedChars: 0, prunedRecords, pruneOnly: true },
++      });
++      return request;
++    };
++
++    const retainedWindow = outbound.slice(bounds.end);
++    const currentTurn = outbound.slice(bounds.insertAt);
++    const query = newestQuery(currentTurn, bounds.eventIds);
++    if (!query) return pruneOnly();
++    const pointers = sourcePointers(retainedWindow);
++    const run = typeof runId === 'string' ? runId.trim() : '';
++    if (!pointers.current_window_cursors.length && !pointers.current_window_call_ids.length && !run) return pruneOnly();
++
++    const result = await runBridge(settings, {
++      query, store_root: settings.store_root, corpus_messages_path: settings.corpus_messages_path,
++      max_injection_chars: settings.max_injection_chars, relevance_threshold: settings.relevance_threshold,
++      top_k: settings.top_k, ...pointers, current_run_id: run || null,
++    });
++    if (result?.ok !== true || result.fail_open !== false || result.accepted !== true
++        || (result.dedup_mode !== 'exact_pointers' && result.dedup_mode !== 'run_fallback')) return pruneOnly();
++    const { injected_text: text, injected_chars: chars } = result;
++    if (typeof text !== 'string' || text.length > settings.max_injection_chars || !text.trim()
++        || chars !== [...text].length || chars > settings.max_injection_chars) return pruneOnly();
++
++    // 后置注入：放在“系统前缀 + 保留近期对话”之后、最新一轮输入之前，保持前置历史 KV Cache 稳定。
++    const request = [
++      ...outbound.slice(0, bounds.start),
++      ...outbound.slice(bounds.end, bounds.insertAt),
++      message('user', text, { ephemeral: true }),
++      ...currentTurn,
++    ];
++    log?.emit?.('debug', 'Memory Palace context applied', { event: 'memory_palace_hook', data: {
++      dedupMode: result.dedup_mode, injectedChars: chars, prunedRecords,
++    } });
++    return request;
++  } catch {
++    return outbound;
++  }
++}

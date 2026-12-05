@@ -1,0 +1,2 @@
+{"type":"message","ts":"2026-06-30T16:30:00Z","source":"qq","origin":"external","senderKey":"qq:synthetic-user","text":"Synthetic chat body 夏天","meta":{"sample":true}}
+{"type":"message","ts":"2026-07-01T00:00:00+09:00","source":"qq","origin":"external","senderKey":"qq:synthetic-user","text":"SYNTHETIC_PRIVATE_EVENT_BODY","tags":["fixture"]}

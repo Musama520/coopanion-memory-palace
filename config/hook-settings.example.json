@@ -1,0 +1,14 @@
+{
+  "enabled": false,
+  "max_injection_chars": 1500,
+  "recent_window_turns": 10,
+  "prune_chunk_size": 6,
+  "always_prune": true,
+  "relevance_threshold": 6,
+  "top_k": 3,
+  "timeout_ms": 1500,
+  "python_exe": "<YOUR_PYTHON_EXE>",
+  "repo_root": "<YOUR_REPO_ROOT>",
+  "store_root": "<YOUR_INDEX_STORE_ROOT>",
+  "corpus_messages_path": "<YOUR_CORPUS_MESSAGES_JSONL_PATH>"
+}
