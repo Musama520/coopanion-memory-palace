@@ -528,10 +528,10 @@ index 0000000..dfc501d
 +});
 diff --git a/src/core/memory_palace_hook.ts b/src/core/memory_palace_hook.ts
 new file mode 100644
-index 0000000..8762caa
+index 0000000..5c08f1c
 --- /dev/null
 +++ b/src/core/memory_palace_hook.ts
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,322 @@
 +import { spawn } from 'node:child_process';
 +import { readFile } from 'node:fs/promises';
 +import { join } from 'node:path';
@@ -601,6 +601,7 @@ index 0000000..8762caa
 +  let uncertainStart = records.length;
 +  const tools = new Map<string, { index: number; kind: string }[]>();
 +  const eventIds = new Set<string>();
++  const frameHasChat = new Map<string, boolean>();
 +  for (const [index, { item, context }] of records.entries()) {
 +    const role = item.type === 'message' ? item.role : undefined;
 +    if (context.head === true || role === 'system' || role === 'developer') prefixEnd = index + 1;
@@ -617,6 +618,10 @@ index 0000000..8762caa
 +    group.push({ index, kind: item.type });
 +    tools.set(item.call_id, group);
 +    if (item.type === 'function_call' && item.name === EVENT_FRAME) eventIds.add(item.call_id);
++    if (item.type === 'function_call_output' && context.frame?.events.length) {
++      const hasChat = context.frame.events.some(isChatEvent);
++      frameHasChat.set(item.call_id, (frameHasChat.get(item.call_id) ?? false) || hasChat);
++    }
 +  }
 +
 +  // A cut between a call and its output would split the pair.
@@ -630,7 +635,7 @@ index 0000000..8762caa
 +    }
 +  }
 +
-+  const starts: { index: number; safe: boolean }[] = [];
++  const starts: { index: number; safe: boolean; hasDialogue: boolean; hasNonChatFrame: boolean }[] = [];
 +  let openCrossings = 0;
 +  let hasResponse = true;
 +  let prevResponseId: string | undefined;
@@ -641,19 +646,46 @@ index 0000000..8762caa
 +    const sameResponse = responseId !== undefined && responseId === prevResponseId;
 +    prevResponseId = responseId;
 +    if (context.head === true || context.ephemeral === true || role === 'system' || role === 'developer') continue;
-+    const isInput = role === 'user'
-+      || ((item.type === 'function_call' || item.type === 'function_call_output') && eventIds.has(item.call_id))
-+      || (item.type === 'function_call_output' && Boolean(context.frame?.events.length));
-+    if (isInput && hasResponse) starts.push({ index, safe: openCrossings === 0 && !sameResponse });
++    const frameEvents = context.frame?.events;
++    const isEventCall = item.type === 'function_call' && eventIds.has(item.call_id);
++    const isEventOutput = item.type === 'function_call_output'
++      && (eventIds.has(item.call_id) || Boolean(frameEvents?.length));
++    const isInput = role === 'user' || isEventCall || isEventOutput;
++    if (isInput) {
++      if (hasResponse) {
++        starts.push({ index, safe: openCrossings === 0 && !sameResponse, hasDialogue: false, hasNonChatFrame: false });
++      }
++      const current = starts[starts.length - 1];
++      if (role === 'user') {
++        if (frameEvents?.length) {
++          if (frameEvents.some(isChatEvent)) current.hasDialogue = true;
++          else current.hasNonChatFrame = true;
++        } else if (!itemText(item).trimStart().startsWith('[system]')) {
++          current.hasDialogue = true;
++        }
++      } else if (isEventOutput) {
++        if (frameEvents?.length) {
++          if (frameEvents.some(isChatEvent)) current.hasDialogue = true;
++          else current.hasNonChatFrame = true;
++        } else {
++          current.hasDialogue = true;
++        }
++      } else if (isEventCall) {
++        if (frameHasChat.get(item.call_id) === false) current.hasNonChatFrame = true;
++        else current.hasDialogue = true;
++      }
++    }
 +    hasResponse = !isInput;
 +  }
 +  const postPrefix = starts.filter(({ index }) => index >= prefixEnd);
 +  if (!postPrefix.length) return null;
 +  const safeStarts = postPrefix.filter(({ safe }) => safe);
 +  if (!safeStarts.length) return null;
-+  // 按 prune_chunk_size 台阶推进裁剪起点，确保连续多轮内保留前缀字节级一致。
-+  const dropTurns = Math.floor(Math.max(0, postPrefix.length - recentTurns) / chunkSize) * chunkSize;
-+  const limit = Math.min(postPrefix[dropTurns].index, uncertainStart);
++  // 按 prune_chunk_size 台阶推进裁剪起点，且仅计真实对话轮次，避免 gaming.observation 等非对话观测帧挤占对话窗口。
++  const dialogueTurns = postPrefix.filter(({ hasDialogue, hasNonChatFrame }) => hasDialogue || !hasNonChatFrame);
++  const dropTurns = Math.floor(Math.max(0, dialogueTurns.length - recentTurns) / chunkSize) * chunkSize;
++  const targetIndex = dropTurns > 0 ? dialogueTurns[dropTurns].index : postPrefix[0].index;
++  const limit = Math.min(targetIndex, uncertainStart);
 +  const safeCuts = safeStarts.filter(({ index }) => index <= limit);
 +  if (!safeCuts.length) return null;
 +  return {

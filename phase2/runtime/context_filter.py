@@ -12,6 +12,14 @@ if TYPE_CHECKING:
 
 INDEX_META_NAME = "phase2_index_meta.json"
 EXTERNAL_EVENT_FRAME = "external_event_frame"
+# 与宿主 memory_palace_hook.ts 保持一致：仅将真实用户对话事件计入对话轮次窗口。
+CHAT_EVENT_TYPES = frozenset({
+    "qq.message",
+    "desktop-pet.message",
+    "wechat.message",
+    "desktop-pet.answer",
+    "console.message",
+})
 Record = TypeVar("Record")
 
 
@@ -155,6 +163,39 @@ def _get(value, key, default=None):
     return getattr(value, key, default)
 
 
+def _frame_events(context):
+    events = _get(_get(context, "frame"), "events")
+    if isinstance(events, Sequence) and not isinstance(events, (str, bytes)) and len(events) > 0:
+        return events
+    return None
+
+
+def _is_chat_event(event) -> bool:
+    tags = _get(event, "tags")
+    if isinstance(tags, (list, tuple, set, frozenset)) and "snapshot" in tags:
+        return False
+    event_type = _get(event, "type")
+    return isinstance(event_type, str) and event_type in CHAT_EVENT_TYPES
+
+
+def _item_text(item) -> str:
+    content = _get(item, "content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+        parts = []
+        for part in content:
+            text = _get(part, "text")
+            if isinstance(text, str):
+                parts.append(text)
+                continue
+            refusal = _get(part, "refusal")
+            if isinstance(refusal, str):
+                parts.append(refusal)
+        return "".join(parts)
+    return ""
+
+
 @dataclass(frozen=True)
 class ContextBounds:
     start: int
@@ -174,6 +215,7 @@ def context_bounds(
     uncertain_start = len(records)
     tools = {}
     event_ids = set()
+    frame_has_chat: dict[str, bool] = {}
     for i, entry in enumerate(records):
         item = _get(entry, "item", entry)
         context = _get(entry, "context")
@@ -191,6 +233,11 @@ def context_bounds(
             tools.setdefault(call_id, []).append((i, kind))
             if kind == "function_call" and _get(item, "name") == EXTERNAL_EVENT_FRAME:
                 event_ids.add(call_id)
+            if kind == "function_call_output":
+                events = _frame_events(context)
+                if events:
+                    has_chat = any(_is_chat_event(event) for event in events)
+                    frame_has_chat[call_id] = frame_has_chat.get(call_id, False) or has_chat
 
     # A cut between a call and its output would split the pair.
     crossings = [0] * (len(records) + 1)
@@ -215,24 +262,55 @@ def context_bounds(
         prev_response_id = response_id
         if _get(context, "head") is True or _get(context, "ephemeral") is True or role in ("system", "developer"):
             continue
-        is_input = (role == "user"
-                    or (kind in ("function_call", "function_call_output") and _get(item, "call_id") in event_ids)
-                    or (kind == "function_call_output" and bool(_get(_get(context, "frame"), "events"))))
+        events = _frame_events(context)
+        call_id = _get(item, "call_id")
+        is_event_call = kind == "function_call" and call_id in event_ids
+        is_event_output = kind == "function_call_output" and (call_id in event_ids or bool(events))
+        is_input = role == "user" or is_event_call or is_event_output
         if is_input:
             if has_response:
-                starts.append((i, open_crossings == 0 and not same_response))
+                starts.append({
+                    "index": i,
+                    "safe": open_crossings == 0 and not same_response,
+                    "has_dialogue": False,
+                    "has_non_chat_frame": False,
+                })
+            current = starts[-1]
+            if role == "user":
+                if events:
+                    if any(_is_chat_event(event) for event in events):
+                        current["has_dialogue"] = True
+                    else:
+                        current["has_non_chat_frame"] = True
+                elif not _item_text(item).lstrip().startswith("[system]"):
+                    current["has_dialogue"] = True
+            elif is_event_output:
+                if events:
+                    if any(_is_chat_event(event) for event in events):
+                        current["has_dialogue"] = True
+                    else:
+                        current["has_non_chat_frame"] = True
+                else:
+                    current["has_dialogue"] = True
+            elif is_event_call:
+                if frame_has_chat.get(call_id) is False:
+                    current["has_non_chat_frame"] = True
+                else:
+                    current["has_dialogue"] = True
             has_response = False
         else:
             has_response = True
 
-    post_prefix = [(i, safe) for i, safe in starts if i >= prefix_end]
+    post_prefix = [turn for turn in starts if turn["index"] >= prefix_end]
     if not post_prefix:
         return None
-    safe_starts = [i for i, safe in post_prefix if safe]
+    safe_starts = [turn["index"] for turn in post_prefix if turn["safe"]]
     if not safe_starts:
         return None
-    drop_turns = (max(0, len(post_prefix) - recent_window_turns) // prune_chunk_size) * prune_chunk_size
-    target_index = post_prefix[drop_turns][0]
+    # 仅按真实对话轮次计算裁剪台阶，避免 gaming.observation 等非对话观测帧挤占最近对话窗口。
+    dialogue_turns = [turn for turn in post_prefix if turn["has_dialogue"] or not turn["has_non_chat_frame"]]
+    drop_turns = (max(0, len(dialogue_turns) - recent_window_turns) // prune_chunk_size) * prune_chunk_size
+    target_index = dialogue_turns[drop_turns]["index"] if drop_turns > 0 else post_prefix[0]["index"]
     limit = min(target_index, uncertain_start)
     safe_cuts = [i for i in safe_starts if i <= limit]
     if not safe_cuts:
