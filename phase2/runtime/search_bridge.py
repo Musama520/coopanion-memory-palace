@@ -50,6 +50,76 @@ _CONVERSATIONAL_MARKER_RE = re.compile(
 )
 _SYNTHETIC_TERM_PREFIXES = ("字:", "量:", "等价:", "意图:")
 _SMALL_CORPUS_LIMIT = 10
+_MAX_PRUNED_TURNS = 24
+_MAX_PRUNED_TURN_FIELD_CHARS = 500
+_MAX_SALVAGE_TURNS = 2
+_SALVAGE_HEADER = "[本轮前序刚裁对话片段（仅作上下文衔接参考）]"
+_EN_FUNCTION_WORDS = frozenset({
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "do", "does", "did", "have", "has", "had", "can", "could", "will", "would", "shall", "should", "may", "might",
+    "what", "where", "when", "who", "whom", "whose", "why", "how", "which", "that", "this", "these", "those",
+    "in", "on", "at", "to", "for", "of", "with", "about", "from", "into", "by", "as", "or", "and", "but", "if",
+    "not", "so", "than", "then", "too", "very", "any", "some", "all", "my", "your", "our", "we", "me", "us",
+})
+# 针对本轮刚裁对话的显式话语回指模式（允许 1a）：要求显式话语回指动词，无物理现场直指歧义。
+_PRUNED_SPEECH_REF_RE = re.compile(
+    r"(?:刚才|刚刚|前面|上面|之前|上次)(?:说|提|聊|讲|发|定|选|给|问)(?:过|到|完)?的"
+    r"|还记得(?:刚才|刚刚|前面|上面)"
+)
+_PRUNED_ANAPHORA_RE = re.compile(
+    _PRUNED_SPEECH_REF_RE.pattern
+    + r"|\b(?:just\s+(?:named|mentioned|said|described|discussed)"
+    + r"|mentioned\s+earlier|said\s+earlier|named\s+earlier"
+    + r"|(?:earlier|previous)\s+(?:one|topic|object|plan|item|detail|step))\b"
+)
+# 前序时间/位序 + 远指量词（允许 1b 候选）：存在话语回指与现场直指双义性，须结合句法消歧。
+_PRUNED_DEICTIC_REF_RE = re.compile(
+    r"(?:刚才|刚刚|前面|上面|之前|上次)那(?:个|台|套|件|份|条|项|款|组|批|段|次|轮|位|班|把|张|根|块|只|支|盒|瓶|杯|家|处|座|辆|种|类)"
+)
+_PRUNED_REF_STRIP_RE = re.compile(_PRUNED_ANAPHORA_RE.pattern + "|" + _PRUNED_DEICTIC_REF_RE.pattern)
+# 现场抱怨/惊叹反问构式与日常意愿（硬排斥现场吐槽，不伤及常规未完成陈述或方法查询）。
+_PRUNED_COMPLAINT_RE = re.compile(
+    r"(?:怎么|咋)(?:还|又|老|总|突然|忽然|一直|这么|那么|没|不)"
+    r"|为什么(?:还|又|老|总|突然|忽然|一直|这么|那么)"
+    r"|了(?:没有|没|吗)$"
+    r"|想(?:吃|喝|睡|躺|歇|去玩|回家|下班)"
+)
+# 纯感官程度评价与突发/瞬时事件吐槽（用于允许 1b 消歧，排除无跟进意图的现场描述）。
+_PRUNED_SENSORY_EVENT_RE = re.compile(
+    r"(?:好|很|太|真|挺|特别|非常|超|巨)(?:大|小|吵|热|冷|慢|快|重|轻|累|困|疼|痛|苦|酸|甜|咸|辣|焦|臭|香|烦|忙|饿|渴|挤|堵|暗|亮|贵|差|难|多|少|烂|破|糟|久)"
+    r"|(?:突然|忽然)[^，。？！?!]{1,8}"
+    r"|又[^，。？！?!]{1,4}了$"
+)
+# 前序议题/故障/处理跟进陈述谓语（用于允许 1b 放行明确延续前文的陈述句）。
+_PRUNED_FOLLOWUP_PRED_RE = re.compile(
+    r"解决|处理|修复|修好|排查|确认|核对|核实|落实|跟进|搞定|完成|继续|重测|复测|记录|补充|修改|调整"
+    r"|生效|恢复|报错|异常|故障|问题|参数|方案|步骤|配置|原因|进展|结果|数据|对齐|更新|发我|发来|传给我|记下|忘了|没记清"
+)
+# 无回指锚点时拦截人称代词、日常疑问尾词、非“呢”句末语气词与日常时间句首。
+_PRUNED_UNANCHORED_CONV_RE = re.compile(
+    r"[我你咱俺]"
+    r"|(?:[了啊呀吧哦啦嘛哈嘿哇哟噢嗯]+|吗[呀啊]?)$"
+    r"|(?:怎么样|咋样|如何|干嘛|干啥|忙啥|吃什么|吃啥|做什么|干什么)$"
+    r"|^(?:周[一二三四五六日天]|星期[一二三四五六日天]|周末|今[天早晚]|明[天早晚]|昨[天晚]|刚(?:才|刚)(?!说|提|聊|讲)|一会儿|以后|别|不要|不想|先|正在|怎么|为什么|记得(?!吗)|去)"
+)
+# 明确信息查询信号（含句末“呢”追问与非抱怨“怎么+动作”，兼容英文疑问词）。
+_PRUNED_INQUIRY_RE = re.compile(
+    r"什么|叫啥|是啥|哪[个种款家本位儿里]|多少|几[个次本天岁]|多[高大重久长]|是否|有无|有没有|是不是|能不能"
+    r"|怎么(?!还|又|老|总|突然|忽然|一直|这么|那么|没|不)|如何|来着|具体|细节|呢[？?]?$|[？?]"
+    r"|\b(?:what|which|where|when|who|how)\b"
+)
+# 允许 3b 独立短实体形态护栏：排除句子标点、指示/人称/时间前缀、谓词状态词、感官评价及句首叠词。
+_PRUNED_ENTITY_DISQUALIFY_RE = re.compile(
+    r"[。！!，,;；…~～\s]"
+    r"|^(?:[我你他她它咱俺]|(?:这|那)[个台套组件份条项款批段次轮位班把张根块只支盒瓶杯家处座辆种样里边儿]|今[天早晚年]|昨[天晚年]|明[天早晚年]|刚[才刚]|周[一二三四五六日天]|星期)"
+    r"|[我你咱俺吗呢啊呀吧哦啦嘛哈嘿哇哟噢嗯]"
+    r"|[了着]$"
+    r"|(?:得(?:很|太|头|发|不|没)|是有|不是|没有|有个|有股|有点|有些|有种|变得|觉得|感觉|好像|似乎|开始|正在|一直|突然|忽然|已经|还没|还不|还是|就是|都是|也是|是在|还在|都在)"
+    r"|(?:好|很|太|真|挺|特别|非常|超|巨)(?:大|小|吵|热|冷|慢|快|重|轻|累|困|疼|痛|苦|酸|甜|咸|辣|焦|臭|香|烦|忙|饿|渴|挤|堵|暗|亮|贵|差|难|多|少|烂|破|糟|久)"
+    r"|(?:不|没)(?:行|错|好|大|小|亮|响|动|绿|红|开|关|转|稳|准|够|到|来|去|见|在|用|能|会|想|要|算|变)"
+    r"|^(.)\1"
+)
+_PRUNED_STANDALONE_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]{3,6}")
 
 
 def _has_technical_identifier(query: str) -> bool:
@@ -229,6 +299,308 @@ def _pointers(request, key):
     return pointer_set(values)
 
 
+def _pruned_turns(request) -> tuple[tuple[str, str], ...]:
+    raw = request.get("pruned_turns")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("invalid pruned_turns")
+    turns: list[tuple[str, str]] = []
+    for entry in raw[-_MAX_PRUNED_TURNS:]:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid pruned_turns item")
+        user = entry.get("user", "")
+        assistant = entry.get("assistant", "")
+        if not isinstance(user, str) or not isinstance(assistant, str):
+            raise ValueError("invalid pruned_turns text")
+        u_clean = user.strip()[:_MAX_PRUNED_TURN_FIELD_CHARS]
+        a_clean = assistant.strip()[:_MAX_PRUNED_TURN_FIELD_CHARS]
+        if u_clean or a_clean:
+            turns.append((u_clean, a_clean))
+    return tuple(turns)
+
+
+def _substantive_tokens(tokens, low_signal_terms) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if token in seen or token in low_signal_terms or token in _EN_CHAT_WORDS or token in _EN_FUNCTION_WORDS:
+            continue
+        if len(token) == 1 and token.isascii() and token.isalpha():
+            continue
+        seen.add(token)
+        result.append(token)
+    return result
+
+
+def _classify_salvage_mode(query: str, norm: str, stripped: str, analysis, low_signal_terms) -> str | None:
+    """刚裁对话打捞白名单路由（三允许、一默认拒绝）：仅明确回指、实体+目标属性追问或独立专有实体短词放行。"""
+    has_speech_anaphora = bool(_PRUNED_ANAPHORA_RE.search(norm))
+    has_recall = bool(_RECALL_CUE_RE.search(norm))
+    has_deictic = bool(_PRUNED_DEICTIC_REF_RE.search(norm))
+    has_tech = _has_technical_identifier(query)
+    is_complaint = bool(_PRUNED_COMPLAINT_RE.search(stripped))
+    is_sensory_event = bool(_PRUNED_SENSORY_EVENT_RE.search(stripped))
+    has_inquiry = bool(_PRUNED_INQUIRY_RE.search(norm)) and not is_complaint
+    has_followup = bool(_PRUNED_FOLLOWUP_PRED_RE.search(stripped))
+
+    # 允许 1：明确历史回指（1a 显式话语/回溯词；1b 受控前序指示回指，排斥抱怨与感官吐槽并要求查询或跟进陈述）
+    if has_speech_anaphora:
+        return "speech_anaphora"
+    if has_recall and not is_complaint:
+        return "recall"
+    if has_deictic and not is_complaint and not is_sensory_event and (has_inquiry or has_followup):
+        return "deictic_anaphora"
+
+    # 无历史回指锚点时先拦抱怨反问与无锚点日常对话
+    if is_complaint or _PRUNED_UNANCHORED_CONV_RE.search(stripped):
+        return None
+
+    effective_facets = tuple(
+        facet for facet in analysis.facets
+        if not facet.is_low_signal
+        and len(facet.raw) >= 2
+        and facet.raw not in low_signal_terms
+        and facet.raw not in _EN_CHAT_WORDS
+        and facet.raw not in _EN_FUNCTION_WORDS
+    )
+
+    # 允许 2：明确实体 + 目标属性追问（不满足时继续下探允许 3，以兼容“纯短实体+问号”直追）
+    if has_inquiry and (
+        has_tech
+        or len(effective_facets) >= 2
+        or (analysis.intent != "GENERAL" and len(effective_facets) >= 1)
+        or (len(effective_facets) == 1 and len(effective_facets[0].raw) >= 4 and bool(re.search(r"呢[？?]?$", norm)))
+    ):
+        return "entity_inquiry"
+
+    # 允许 3：独立、明确的专有实体短词（3a 严格技术/版本标识；3b 3–6 字纯短名词形态）
+    raw_trimmed = unicodedata.normalize("NFKC", query.strip())
+    if (
+        has_tech
+        and not re.search(r"[。！!，,;；]", raw_trimmed)
+        and len(_substantive_tokens(analysis.all_terms, low_signal_terms)) <= 4
+    ):
+        return "tech_entity"
+
+    no_q = re.sub(r"[？?]+$", "", norm)
+    if (
+        not _PRUNED_ENTITY_DISQUALIFY_RE.search(no_q)
+        and _PRUNED_STANDALONE_HAN_RE.fullmatch(no_q)
+        and len(effective_facets) == 1
+        and effective_facets[0].raw == no_q
+    ):
+        return "standalone_entity"
+
+    # 默认拒绝：其余无历史锚点的普通陈述句一律不触发打捞
+    return None
+
+
+def _salvage_pruned_turns(
+    query: str,
+    analysis,
+    pruned_turns: tuple[tuple[str, str], ...],
+    memories,
+    *,
+    normalize_text,
+    tokenize_document,
+    low_signal_terms,
+    analyze_query=None,
+) -> tuple[tuple[str, str], ...]:
+    """纯内存轻量打捞：按三允许白名单（历史回指/实体属性追问/独立专有短词）捞回 1~2 轮原话，其余陈述句默认拒绝。"""
+    if not pruned_turns:
+        return ()
+
+    norm = normalize_text(query).strip()
+    stripped = re.sub(r"[？?！!。.~～,，、\s]+$", "", norm)
+    if not stripped or _SALUTATION_ONLY_RE.fullmatch(stripped):
+        return ()
+    if re.fullmatch(r"[a-z0-9\s'.,!?~-]+", norm):
+        words = re.findall(r"[a-z]+", norm)
+        if not words or all(word in _EN_CHAT_WORDS for word in words):
+            return ()
+
+    mode = _classify_salvage_mode(query, norm, stripped, analysis, low_signal_terms)
+    if mode is None:
+        return ()
+
+    # 对回指/回溯模式先剥离回指前缀再提取实义内容词元与实体块，避免指代词本身撞车无关轮次。
+    active_analysis = analysis
+    if mode in ("speech_anaphora", "deictic_anaphora", "recall") and analyze_query is not None:
+        content_query = _PRUNED_REF_STRIP_RE.sub(" ", norm).strip()
+        if content_query and content_query != norm:
+            active_analysis = analyze_query(content_query)
+
+    query_tokens = _substantive_tokens(active_analysis.all_terms, low_signal_terms)
+    effective_facets = tuple(
+        facet for facet in active_analysis.facets
+        if not facet.is_low_signal
+        and len(facet.raw) >= 2
+        and facet.raw not in low_signal_terms
+        and facet.raw not in _EN_CHAT_WORDS
+        and facet.raw not in _EN_FUNCTION_WORDS
+    )
+    entity_tokens: list[str] = []
+    entity_raws: list[str] = []
+    if mode == "deictic_anaphora" and active_analysis.entity_facet_indices:
+        for ei in active_analysis.entity_facet_indices:
+            ef = active_analysis.facets[ei]
+            if not ef.is_low_signal:
+                entity_raws.append(ef.raw)
+                entity_tokens.extend(_substantive_tokens(ef.terms, low_signal_terms))
+
+    has_tech_ident = _has_technical_identifier(query)
+    tech_tokens = [
+        tok.lower() for tok in _ASCII_TOKEN_RE.findall(unicodedata.normalize("NFKC", query))
+        if _has_technical_identifier(tok)
+    ] if has_tech_ident else []
+
+    corpus_size = len(memories)
+    max_idf = math.log(1.0 + (max(corpus_size, 1) - 0.5) / 1.5)
+    df_cache: dict[str, int] = {}
+
+    def formal_idf_ratio(term: str) -> float:
+        if corpus_size < _SMALL_CORPUS_LIMIT:
+            return 1.0
+        if term not in df_cache:
+            count = 0
+            for item in memories:
+                if term in tokenize_document(f"{item.title} {' '.join(item.tags)} {item.content}"):
+                    count += 1
+            df_cache[term] = count
+        count = df_cache[term]
+        if count == 0:
+            # 正式库未收录的本轮新实体/新词元处于裁剪真空期，区分度视为最高。
+            return 1.0
+        return math.log(1.0 + (corpus_size - count + 0.5) / (count + 0.5)) / max_idf
+
+    scored: list[tuple[float, int, tuple[str, str]]] = []
+    total_q = max(len(query_tokens), 1)
+    is_anaphoric_mode = mode in ("speech_anaphora", "deictic_anaphora")
+    for idx, turn in enumerate(pruned_turns):
+        turn_text = f"{turn[0]} {turn[1]}".strip()
+        turn_norm = normalize_text(turn_text)
+        turn_tokens = set(tokenize_document(turn_text))
+        matched = [term for term in query_tokens if term in turn_tokens]
+        exact_facets = [facet.raw for facet in effective_facets if facet.raw in turn_norm]
+        if not matched and not exact_facets:
+            continue
+
+        term_ratio = len(matched) / total_q
+        qualifies = False
+        if is_anaphoric_mode:
+            # 排除仅在提问侧重复回指话术、而回答侧未包含任何实义词的“回声追问轮”，优先定位真实前件轮。
+            turn_user_norm = normalize_text(turn[0]) if turn[0] else ""
+            user_is_anaphoric_echo = bool(
+                turn_user_norm
+                and (
+                    _PRUNED_ANAPHORA_RE.search(turn_user_norm)
+                    or (mode == "deictic_anaphora" and _PRUNED_DEICTIC_REF_RE.search(turn_user_norm) and _PRUNED_INQUIRY_RE.search(turn_user_norm))
+                )
+            )
+            assistant_tokens = set(tokenize_document(turn[1])) if turn[1] else set()
+            assistant_norm = normalize_text(turn[1]) if turn[1] else ""
+            assistant_has_anchor = (
+                any(term in assistant_tokens for term in matched)
+                or any(facet in assistant_norm for facet in exact_facets)
+            )
+            if user_is_anaphoric_echo and not assistant_has_anchor:
+                continue
+            if mode == "deictic_anaphora" and (entity_tokens or entity_raws):
+                qualifies = (
+                    any(tok in turn_tokens for tok in entity_tokens)
+                    or any(raw in turn_norm for raw in entity_raws)
+                )
+            else:
+                qualifies = bool(matched or exact_facets)
+        elif mode == "recall":
+            # 显式历史回溯词需命中被裁轮次中足够清晰的实义词或完整词块。
+            if exact_facets or len(matched) >= 2:
+                avg_r = sum(formal_idf_ratio(t) for t in matched) / len(matched) if matched else 1.0
+                qualifies = avg_r >= 0.45
+            elif matched and term_ratio >= 0.50:
+                qualifies = formal_idf_ratio(matched[0]) >= 0.65
+        elif mode == "entity_inquiry":
+            if tech_tokens:
+                qualifies = any(tok in turn_norm for tok in tech_tokens) and bool(matched or exact_facets)
+            elif term_ratio >= 0.50 and (exact_facets or len(matched) >= 2):
+                avg_r = sum(formal_idf_ratio(t) for t in matched) / len(matched) if matched else 1.0
+                qualifies = avg_r >= 0.55
+        elif mode == "tech_entity":
+            qualifies = any(tok in turn_norm for tok in tech_tokens) and bool(matched or exact_facets)
+        elif mode == "standalone_entity":
+            if term_ratio >= 1.0 and exact_facets:
+                avg_r = sum(formal_idf_ratio(t) for t in matched) / len(matched) if matched else 1.0
+                qualifies = avg_r >= 0.85
+
+        if not qualifies:
+            continue
+        rarity_sum = sum(formal_idf_ratio(t) for t in matched)
+        recency_weight = 0.35 if is_anaphoric_mode else 0.05
+        score = rarity_sum + 2.0 * len(exact_facets) + recency_weight * idx
+        scored.append((score, idx, turn))
+
+    if scored:
+        scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        chosen = sorted(scored[:_MAX_SALVAGE_TURNS], key=lambda row: row[1])
+        return tuple(row[2] for row in chosen)
+
+    # 兜底：纯无实体显式话语回指追问，捞回最靠近裁剪边界的 1~2 轮实义对话。
+    if mode == "speech_anaphora" and _PRUNED_SPEECH_REF_RE.search(norm) and _PRUNED_INQUIRY_RE.search(norm):
+        return pruned_turns[-_MAX_SALVAGE_TURNS:]
+    return ()
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _budget_used(text: str) -> int:
+    """统一按字符数与 UTF-16 码元数的上界计量预算，防止含补充平面字符时超限。"""
+    return max(len(text), _utf16_len(text))
+
+
+def _clip_to_budget(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars and _utf16_len(text) <= max_chars:
+        return text
+    out = []
+    units = 0
+    for ch in text:
+        step = 2 if ord(ch) > 0xFFFF else 1
+        if len(out) + 1 > max_chars or units + step > max_chars:
+            break
+        out.append(ch)
+        units += step
+    return "".join(out).rstrip()
+
+
+def _format_salvaged_turns(turns: tuple[tuple[str, str], ...], max_chars: int) -> str:
+    if not turns or max_chars < len(_SALVAGE_HEADER) + 12:
+        return ""
+    lines = [_SALVAGE_HEADER]
+    used_len = len(_SALVAGE_HEADER)
+    used_u16 = _utf16_len(_SALVAGE_HEADER)
+    for user, assistant in turns:
+        parts = []
+        if user:
+            parts.append(f"用户: {user}")
+        if assistant:
+            parts.append(f"助手: {assistant}")
+        line = "- " + "｜".join(parts)
+        remain = min(max_chars - used_len - 1, max_chars - used_u16 - 1)
+        if remain < 12:
+            break
+        clipped = _clip_to_budget(line, remain)
+        if not clipped:
+            break
+        lines.append(clipped)
+        used_len += 1 + len(clipped)
+        used_u16 += 1 + _utf16_len(clipped)
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
 def search(request: dict) -> dict:
     start = perf_counter()
     query = _required_text(request, "query")
@@ -250,6 +622,7 @@ def search(request: dict) -> dict:
     if run_id is not None and not isinstance(run_id, str):
         raise ValueError("invalid current_run_id")
     run_id = run_id.strip() if run_id else None
+    pruned_turns = _pruned_turns(request)
 
     meta_path = store_root / INDEX_META_NAME
     if not (store_root / "memories").is_dir() or not meta_path.is_file():
@@ -259,7 +632,12 @@ def search(request: dict) -> dict:
 
     from memory_palace_p1.injection.injector import ContextInjector
     from memory_palace_p1.retrieval.retriever import MemoryRetriever, RetrievalConfig
-    from memory_palace_p1.retrieval.tokenizer import analyze_query, normalize_text, tokenize_document
+    from memory_palace_p1.retrieval.tokenizer import (
+        LOW_SIGNAL_TERMS,
+        analyze_query,
+        normalize_text,
+        tokenize_document,
+    )
     from memory_palace_p1.store.core_store import CoreMemoryStore
 
     index = build_pointer_index(meta_path, corpus_path)
@@ -269,7 +647,7 @@ def search(request: dict) -> dict:
                    for item in memories)):
         return _response(start, ok=False, reason="store_provenance_mismatch")
 
-    # Rank the full store before exclusion so overlapping top hits cannot consume top_k.
+    # 路径 1：正式记忆库检索（完整保留 9ae7b55 已验证的 T3 三路径闸门）。
     analysis = analyze_query(query)
     retrieval = MemoryRetriever(config=RetrievalConfig()).retrieve(query, memories, top_k=len(memories))
     dedup = filter_hits(retrieval.hits, index, current_window_msg_uids=uids,
@@ -279,38 +657,107 @@ def search(request: dict) -> dict:
         "dedup_mode": dedup.mode, "excluded_overlap_count": dedup.excluded_overlap_count,
         "relevance_score": float(dedup.hits[0].score) if dedup.hits else 0.0,
     }
+    formal_hits = ()
+    formal_reject_reason = "passed"
     if not dedup.hits:
-        reason = retrieval.gate_reason if retrieval.no_match else dedup.reason
-        return _response(start, reason=reason, **details)
-
-    scored_hits = tuple(hit for hit in dedup.hits if hit.score >= threshold)
-    if not scored_hits:
-        return _response(start, reason="below_relevance_threshold", **details)
-
-    if _has_retrieval_anchor(query, normalize_text):
-        hits = scored_hits[:top_k]
-    elif _is_conversational_utterance(query, normalize_text):
-        return _response(start, reason="insufficient_retrieval_intent", **details)
+        formal_reject_reason = retrieval.gate_reason if retrieval.no_match else dedup.reason
     else:
-        hits = _select_short_entity_hits(
-            scored_hits,
-            analysis,
-            memories,
-            top_k=top_k,
-            normalize_text=normalize_text,
-            tokenize_document=tokenize_document,
-        )
-        if not hits:
-            return _response(start, reason="insufficient_retrieval_intent", **details)
-    bundle = ContextInjector(default_max_chars=max_chars).build(query, replace(retrieval, hits=hits))
-    if not bundle.included_memory_ids:
-        return _response(start, reason="no_hits_within_budget", **details)
-    text = bundle.context_text
-    retrieved_uids = set().union(*(index.memories[mid].msg_uids for mid in bundle.included_memory_ids))
-    assert len(text) <= max_chars
+        scored_hits = tuple(hit for hit in dedup.hits if hit.score >= threshold)
+        if not scored_hits:
+            formal_reject_reason = "below_relevance_threshold"
+        elif _has_retrieval_anchor(query, normalize_text):
+            formal_hits = scored_hits[:top_k]
+        elif _is_conversational_utterance(query, normalize_text):
+            formal_reject_reason = "insufficient_retrieval_intent"
+        else:
+            formal_hits = _select_short_entity_hits(
+                scored_hits,
+                analysis,
+                memories,
+                top_k=top_k,
+                normalize_text=normalize_text,
+                tokenize_document=tokenize_document,
+            )
+            if not formal_hits:
+                formal_reject_reason = "insufficient_retrieval_intent"
+
+    # 路径 2：本次刚裁对话纯内存即时打捞（消除离线 RAG 索引前的真空期）。
+    salvaged_turns = _salvage_pruned_turns(
+        query,
+        analysis,
+        pruned_turns,
+        memories,
+        normalize_text=normalize_text,
+        tokenize_document=tokenize_document,
+        low_signal_terms=LOW_SIGNAL_TERMS,
+        analyze_query=analyze_query,
+    )
+
+    if not formal_hits and not salvaged_turns:
+        return _response(start, reason=formal_reject_reason, **details)
+
+    if formal_hits and not salvaged_turns:
+        bundle = ContextInjector(default_max_chars=max_chars).build(query, replace(retrieval, hits=formal_hits))
+        if not bundle.included_memory_ids:
+            return _response(start, reason="no_hits_within_budget", **details)
+        text = bundle.context_text
+        retrieved_uids = set().union(*(index.memories[mid].msg_uids for mid in bundle.included_memory_ids))
+        assert len(text) <= max_chars
+        assert retrieved_uids.isdisjoint(dedup.excluded_msg_uids)
+        return _response(start, fail_open=False, accepted=True, reason="passed", injected_text=text,
+                         injected_chars=len(text), hit_memory_ids=list(bundle.included_memory_ids),
+                         retrieved_msg_uids=sorted(retrieved_uids), **details)
+
+    if salvaged_turns and not formal_hits:
+        text = _format_salvaged_turns(salvaged_turns, max_chars)
+        if not text:
+            return _response(start, reason="no_hits_within_budget", **details)
+        assert len(text) <= max_chars and _utf16_len(text) <= max_chars
+        return _response(start, fail_open=False, accepted=True, reason="pruned_turn_salvage",
+                         injected_text=text, injected_chars=len(text),
+                         hit_memory_ids=[], retrieved_msg_uids=[], **details)
+
+    # 双路同时命中：统一按 UTF-16 码元与字符数上界扣减预算，确保含补充平面字符时双路安全合并且不超限。
+    bundle = ContextInjector(default_max_chars=max_chars).build(query, replace(retrieval, hits=formal_hits))
+    formal_text = bundle.context_text if bundle.included_memory_ids else ""
+    included_ids = list(bundle.included_memory_ids)
+    retrieved_uids = (
+        set().union(*(index.memories[mid].msg_uids for mid in included_ids))
+        if included_ids else set()
+    )
+    if formal_text:
+        if _budget_used(formal_text) > max_chars:
+            formal_text = _clip_to_budget(formal_text, max_chars)
+        remaining = max_chars - _budget_used(formal_text) - 1
+        salvage_text = _format_salvaged_turns(salvaged_turns, remaining)
+        if not salvage_text and max_chars >= 480:
+            salvage_budget = min(420, max_chars // 3)
+            salvage_candidate = _format_salvaged_turns(salvaged_turns, salvage_budget)
+            if salvage_candidate:
+                formal_budget = max_chars - _budget_used(salvage_candidate) - 1
+                if formal_budget >= 240:
+                    rebuilt = ContextInjector(default_max_chars=formal_budget).build(
+                        query, replace(retrieval, hits=formal_hits)
+                    )
+                    if rebuilt.included_memory_ids:
+                        candidate_formal = rebuilt.context_text
+                        if _budget_used(candidate_formal) > formal_budget:
+                            candidate_formal = _clip_to_budget(candidate_formal, formal_budget)
+                        if candidate_formal:
+                            formal_text = candidate_formal
+                            included_ids = list(rebuilt.included_memory_ids)
+                            retrieved_uids = set().union(*(index.memories[mid].msg_uids for mid in included_ids))
+                            final_remaining = max_chars - _budget_used(formal_text) - 1
+                            salvage_text = _format_salvaged_turns(salvaged_turns, final_remaining)
+        text = f"{formal_text}\n{salvage_text}" if salvage_text else formal_text
+    else:
+        text = _format_salvaged_turns(salvaged_turns, max_chars)
+        if not text:
+            return _response(start, reason="no_hits_within_budget", **details)
+    assert len(text) <= max_chars and _utf16_len(text) <= max_chars
     assert retrieved_uids.isdisjoint(dedup.excluded_msg_uids)
     return _response(start, fail_open=False, accepted=True, reason="passed", injected_text=text,
-                     injected_chars=len(text), hit_memory_ids=list(bundle.included_memory_ids),
+                     injected_chars=len(text), hit_memory_ids=included_ids,
                      retrieved_msg_uids=sorted(retrieved_uids), **details)
 
 

@@ -528,10 +528,10 @@ index 0000000..dfc501d
 +});
 diff --git a/src/core/memory_palace_hook.ts b/src/core/memory_palace_hook.ts
 new file mode 100644
-index 0000000..5c08f1c
+index 0000000..a297c4d
 --- /dev/null
 +++ b/src/core/memory_palace_hook.ts
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,429 @@
 +import { spawn } from 'node:child_process';
 +import { readFile } from 'node:fs/promises';
 +import { join } from 'node:path';
@@ -546,6 +546,13 @@ index 0000000..5c08f1c
 +const CHAT_EVENT_TYPES = new Set([
 +  'qq.message', 'desktop-pet.message', 'wechat.message', 'desktop-pet.answer', 'console.message',
 +]);
++const MAX_PRUNED_TURNS = 18;
++const MAX_PRUNED_TURN_FIELD_CHARS = 400;
++
++interface PrunedTurn {
++  user: string;
++  assistant: string;
++}
 +
 +interface HookSettings {
 +  enabled: boolean;
@@ -750,6 +757,102 @@ index 0000000..5c08f1c
 +  return { current_window_cursors: [...cursors], current_window_call_ids: [...callIds] };
 +}
 +
++function clipText(text: string, maxChars: number): string {
++  const trimmed = text.trim();
++  if (!trimmed) return '';
++  const chars = [...trimmed];
++  return chars.length <= maxChars ? trimmed : chars.slice(0, maxChars).join('');
++}
++
++function extractChatTexts(entry: ContextRecord, eventIds: ReadonlySet<string>): string[] {
++  const { item, context } = entry;
++  if (context.head || context.ephemeral) return [];
++  const events = context.frame?.events;
++  if (item.type === 'message' && item.role === 'user') {
++    if (events?.length) {
++      const text = itemText(item);
++      const out: string[] = [];
++      for (const event of events) {
++        if (!isChatEvent(event)) continue;
++        const { start, chars } = event;
++        if (!Number.isInteger(start) || !Number.isInteger(chars) || start < 0 || chars < 1 || start + chars > text.length) continue;
++        const cleaned = cleanQuery(text.slice(start, start + chars));
++        if (cleaned) out.push(cleaned);
++      }
++      return out;
++    }
++    const raw = itemText(item);
++    if (raw.trimStart().startsWith('[system]')) return [];
++    const cleaned = cleanQuery(raw);
++    return cleaned ? [cleaned] : [];
++  }
++  if (item.type === 'function_call_output' && (eventIds.has(item.call_id) || Boolean(events?.length))) {
++    const text = itemText(item);
++    if (events?.length) {
++      const out: string[] = [];
++      for (const event of events) {
++        if (!isChatEvent(event)) continue;
++        const { start, chars } = event;
++        if (!Number.isInteger(start) || !Number.isInteger(chars) || start < 0 || chars < 1 || start + chars > text.length) continue;
++        const cleaned = cleanQuery(text.slice(start, start + chars));
++        if (cleaned) out.push(cleaned);
++      }
++      return out;
++    }
++    const cleaned = cleanQuery(text.replace(EVENT_FRAME_HEADER_RE, ''));
++    return cleaned ? [cleaned] : [];
++  }
++  return [];
++}
++
++function isNonChatFrame(entry: ContextRecord, eventIds: ReadonlySet<string>): boolean {
++  const { item, context } = entry;
++  if (context.head || context.ephemeral) return false;
++  const events = context.frame?.events;
++  if (!events?.length) return false;
++  const isFrameCarrier = (item.type === 'message' && item.role === 'user')
++    || (item.type === 'function_call_output' && (eventIds.has(item.call_id) || Boolean(events.length)));
++  return isFrameCarrier && !events.some(isChatEvent);
++}
++
++// 从本次被裁剪区段中提取纯内存真实对话轮次（跳过观测/快照帧及其助手回执、系统头与工具载荷），用于消除离线索引前的裁剪真空期。
++function extractPrunedTurns(records: readonly ContextRecord[], eventIds: ReadonlySet<string>): PrunedTurn[] {
++  const turns: PrunedTurn[] = [];
++  let inNonChatTurn = false;
++  for (const entry of records) {
++    const { item, context } = entry;
++    if (context.head || context.ephemeral) continue;
++    const userTexts = extractChatTexts(entry, eventIds);
++    if (userTexts.length) {
++      inNonChatTurn = false;
++      const joined = userTexts.join('\n');
++      const last = turns[turns.length - 1];
++      if (!last || last.assistant) turns.push({ user: joined, assistant: '' });
++      else last.user = last.user ? `${last.user}\n${joined}` : joined;
++      continue;
++    }
++    if (isNonChatFrame(entry, eventIds)) {
++      inNonChatTurn = true;
++      continue;
++    }
++    if (item.type === 'message' && item.role === 'assistant') {
++      if (inNonChatTurn) continue;
++      const reply = itemText(item).trim();
++      if (!reply) continue;
++      const last = turns[turns.length - 1];
++      if (last) last.assistant = last.assistant ? `${last.assistant}\n${reply}` : reply;
++      else turns.push({ user: '', assistant: reply });
++    }
++  }
++  return turns
++    .slice(-MAX_PRUNED_TURNS)
++    .map(({ user, assistant }) => ({
++      user: clipText(user, MAX_PRUNED_TURN_FIELD_CHARS),
++      assistant: clipText(assistant, MAX_PRUNED_TURN_FIELD_CHARS),
++    }))
++    .filter(({ user, assistant }) => Boolean(user || assistant));
++}
++
 +function runBridge(settings: HookSettings, request: object): Promise<BridgeResult | null> {
 +  return new Promise(resolve => {
 +    const child = spawn(settings.python_exe, ['-B', join(settings.repo_root, 'phase2', 'runtime', 'search_bridge.py')], {
@@ -828,10 +931,14 @@ index 0000000..5c08f1c
 +    const run = typeof runId === 'string' ? runId.trim() : '';
 +    if (!pointers.current_window_cursors.length && !pointers.current_window_call_ids.length && !run) return pruneOnly();
 +
++    const prunedTurns = prunedRecords > 0
++      ? extractPrunedTurns(outbound.slice(bounds.start, bounds.end), bounds.eventIds)
++      : [];
 +    const result = await runBridge(settings, {
 +      query, store_root: settings.store_root, corpus_messages_path: settings.corpus_messages_path,
 +      max_injection_chars: settings.max_injection_chars, relevance_threshold: settings.relevance_threshold,
 +      top_k: settings.top_k, ...pointers, current_run_id: run || null,
++      ...(prunedTurns.length ? { pruned_turns: prunedTurns } : {}),
 +    });
 +    if (result?.ok !== true || result.fail_open !== false || result.accepted !== true
 +        || (result.dedup_mode !== 'exact_pointers' && result.dedup_mode !== 'run_fallback')) return pruneOnly();
