@@ -81,6 +81,12 @@ class SyntheticStoreTests(unittest.TestCase):
         self.messages.write_text(json.dumps({"msg_uid": "uid-1", "source_cursor": 0}) + "\n"
                                  + json.dumps({"msg_uid": "uid-2", "call_id": "alias-2"}) + "\n",
                                  encoding="utf-8")
+        # Publish the same synthetic items and pointer aliases used by the filter tests.
+        from phase2.runtime.snapshot import new_snapshot
+        snap = new_snapshot(self.store, corpus, {"runs": {}, "message_count": 16, "chunk_count": 16})
+        (snap.index / self.meta.name).write_bytes(self.meta.read_bytes())
+        (snap.data / self.messages.name).write_bytes(self.messages.read_bytes())
+        snap.publish(store.list_all(), None)
 
     def run_python(self, command, *, payload=None, extra_env=None):
         env = {key: value for key, value in os.environ.items() if key.upper() != "PYTHONPATH"}
@@ -399,10 +405,11 @@ class PatchScopeTests(unittest.TestCase):
         self.assertIn("+++ b/src/core/loop.ts", patch)
         loop = re.split(r"^diff --git ", patch, flags=re.M)[1]
         ranges = re.findall(r"^@@ -(\d+),(\d+) \+\d+,\d+ @@", loop, re.M)
-        self.assertTrue(ranges)
-        for start, length in ranges:
-            first, last = int(start), int(start) + int(length) - 1
-            self.assertTrue(1 <= first <= last <= 90 or 1266 <= first <= last <= 1285, (first, last))
+        self.assertEqual(ranges, [("72", "6"), ("1266", "16")])
+        # Only the invocation gets the host reader. The session format is unchanged.
+        self.assertEqual(loop.count("store: this.d.store"), 1)
+        self.assertNotIn("markMemoryPeer", patch)
+        self.assertNotIn("senderKey", loop)
 
 
 if __name__ == "__main__":

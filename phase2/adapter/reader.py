@@ -35,31 +35,36 @@ def run_directory(root, run_id):
     return path
 
 
+def _same_view(initial, current):
+    return (
+        stat.S_ISREG(current.st_mode)
+        and not verify_source.is_link(current)
+        and os.path.samestat(initial, current)
+        and initial.st_size == current.st_size
+        and initial.st_mtime_ns == current.st_mtime_ns
+    )
+
+
 def read_jsonl(root, run_id, filename, anomaly=skip_anomaly):
-    """Yield valid object records with their one-based physical line numbers."""
+    """Read only the opening extent. Exhaust the iterator and reject audited read errors before publishing."""
     if filename not in SOURCE_FILES:
         raise ValueError("unexpected source file")
     relative = f"{run_id}/{filename}"
     path = run_directory(root, run_id) / filename
+    line = 0
     try:
-        info = path.lstat()
-        if verify_source.is_link(info) or not stat.S_ISREG(info.st_mode):
-            anomaly(run_id, filename, None, "source_read_error")
-            return
-        stream = path.open("rb")
-    except FileNotFoundError:
-        anomaly(run_id, filename, None, "missing_optional_file")
-        return
-    except OSError:
-        anomaly(run_id, filename, None, "source_read_error")
-        return
-
-    with stream:
-        remaining = info.st_size
-        line = 0
         try:
+            info = path.lstat()
+        except FileNotFoundError:
+            anomaly(run_id, filename, None, "missing_optional_file")
+            return
+        if verify_source.is_link(info) or not stat.S_ISREG(info.st_mode):
+            raise OSError("invalid source file")
+
+        with path.open("rb") as stream:
             if not os.path.samestat(info, os.fstat(stream.fileno())):
                 raise OSError("source file changed before opening")
+            remaining = info.st_size
             while remaining:
                 raw = stream.readline(remaining)
                 line += 1
@@ -67,9 +72,10 @@ def read_jsonl(root, run_id, filename, anomaly=skip_anomaly):
                     raise OSError("source file shrank during reading")
                 remaining -= len(raw)
                 if not raw.endswith(b"\n"):
-                    kind = "source_read_error" if remaining else "pending_unterminated_tail"
-                    anomaly(run_id, filename, line, kind)
-                    return
+                    if remaining:
+                        raise OSError("short source read")
+                    anomaly(run_id, filename, line, "pending_unterminated_tail")
+                    break
                 try:
                     encoding = "utf-8-sig" if line == 1 else "utf-8"
                     record = scan_runs.decode_json(raw.decode(encoding))
@@ -80,8 +86,12 @@ def read_jsonl(root, run_id, filename, anomaly=skip_anomaly):
                     anomaly(run_id, filename, line, "non_object_json")
                     continue
                 yield SourceRow(run_id, relative, line, record)
-        except OSError:
-            anomaly(run_id, filename, line or None, "source_read_error")
+
+            # The open handle can still point at an old file after a path replacement.
+            if not _same_view(info, os.fstat(stream.fileno())) or not _same_view(info, path.lstat()):
+                raise OSError("source file changed during reading")
+    except OSError:
+        anomaly(run_id, filename, line or None, "source_read_error")
 
 
 def parse_timestamp(value):

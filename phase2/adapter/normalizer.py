@@ -74,7 +74,7 @@ class NormalizationAudit:
         self.anomaly(row.run_id, row.source_file.rsplit("/", 1)[-1], row.source_line, kind, field)
 
 
-def _user_message(row, audit, strict):
+def _user_message(row, audit, strict, private_peer=None):
     record = row.data
     triple = tuple(record.get(key) for key in ("source", "type", "origin"))
     meta = objects(record.get("meta"))
@@ -84,6 +84,9 @@ def _user_message(row, audit, strict):
         keys = [key for key in (sender, meta.get("conv")) if isinstance(key, str)]
         if any(key.startswith("group:") for key in keys) or not any(key.startswith("private:") for key in keys):
             audit.excluded["non_private_qq_event"] += 1
+            return None
+        if private_peer and {k for k in keys if k.startswith("private:")} != {private_peer}:
+            audit.excluded["other_private_peer"] += 1
             return None
         body = QQ_ENVELOPE.sub("", text, count=1) if isinstance(text, str) else ""
         return "qq", body, "text"
@@ -193,7 +196,7 @@ def _audit_linkage(run_id, transcript, toolcalls, audit):
                 audit.anomaly(run_id, "transcript.jsonl", line, "orphan_call_id", "call_id")
 
 
-def normalize_runs(source_root, run_ids, *, audit=None, strict_allowlist=True) -> list[StandardMessage]:
+def normalize_runs(source_root, run_ids, *, audit=None, strict_allowlist=True, private_peer=None) -> list[StandardMessage]:
     """Normalize selected run directories in stable source order."""
     root = Path(source_root).resolve(strict=True)
     audit = NormalizationAudit() if audit is None else audit
@@ -218,7 +221,7 @@ def normalize_runs(source_root, run_ids, *, audit=None, strict_allowlist=True) -
 
     for run_id in sorted(set(run_ids)):
         for row in read_jsonl(root, run_id, "events.jsonl", audit.anomaly):
-            user = _user_message(row, audit, strict_allowlist)
+            user = _user_message(row, audit, strict_allowlist, private_peer)
             if user is not None:
                 channel, text, field = user
                 add(_messages_from_row(root, row, channel, "user", "historical", [text], field, None, audit),
@@ -233,6 +236,9 @@ def normalize_runs(source_root, run_ids, *, audit=None, strict_allowlist=True) -
             tool = row.data.get("tool")
             if not isinstance(tool, str) or tool not in TOOLS:
                 audit.excluded["unsupported_tool"] += 1
+                continue
+            if private_peer and tool == "qq_send" and objects(row.data.get("args")).get("to") != private_peer:
+                audit.excluded["other_qq_target"] += 1
                 continue
             result = evaluate_receipt(tool, row.data.get("args"), row.data.get("receipt"), row.data.get("failed"))
             field = "args.script" if tool == "pet_say" else "args.text"

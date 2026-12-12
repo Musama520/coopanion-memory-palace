@@ -1,5 +1,5 @@
 diff --git a/src/core/loop.ts b/src/core/loop.ts
-index 3f93aab..b6d1f8b 100644
+index 3f93aab..a06910d 100644
 --- a/src/core/loop.ts
 +++ b/src/core/loop.ts
 @@ -72,6 +72,7 @@ import {
@@ -17,7 +17,7 @@ index 3f93aab..b6d1f8b 100644
 -      const outbound = this.outboundMessages();
 +      const nativeOutbound = this.outboundMessages();
 +      const requestOutbound = await applyMemoryPalaceHook(nativeOutbound, {
-+        log, runId: (this.d.transcript as unknown as { run?: string } | undefined)?.run,
++        log, store: this.d.store, runId: (this.d.transcript as unknown as { run?: string } | undefined)?.run,
 +      });
 +      // Opening metrics below also use the actual request view.
 +      const outbound = requestOutbound;
@@ -38,10 +38,10 @@ index 3f93aab..b6d1f8b 100644
              signal: flight.controller.signal,
 diff --git a/src/core/memory_palace_hook.test.ts b/src/core/memory_palace_hook.test.ts
 new file mode 100644
-index 0000000..dfc501d
+index 0000000..a890af4
 --- /dev/null
 +++ b/src/core/memory_palace_hook.test.ts
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,1061 @@
 +import assert from 'node:assert/strict';
 +import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 +import { tmpdir } from 'node:os';
@@ -49,6 +49,8 @@ index 0000000..dfc501d
 +import { test, type TestContext } from 'node:test';
 +import { functionCall, functionResult, itemText, message, record, type ContextRecord } from '../protocol/open-responses/context.ts';
 +import { nativeChatInput } from '../providers/transport/native-input.ts';
++import { SessionLog } from './session.ts';
++import { JsonlEventStore } from './event-store.ts';
 +import { applyMemoryPalaceHook } from './memory_palace_hook.ts';
 +import { validatePairing } from './truncate.ts';
 +import { prefixFingerprint } from './util.ts';
@@ -74,7 +76,7 @@ index 0000000..dfc501d
 +    await rm(work, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 });
 +  });
 +  return {
-+    config,
++    config, work,
 +    configure: (fields = {}) => writeFile(config, JSON.stringify({
 +      enabled: true, repo_root: work, store_root: join(work, 'index'),
 +      python_exe: process.env.MP_P2_TEST_PYTHON || 'python',
@@ -148,7 +150,7 @@ index 0000000..dfc501d
 +test('replaces completed history and collects exact retained cursors and call IDs', async t => {
 +  const f = await fixture(t);
 +  await f.configure();
-+  const primary = '[12:00] [typed] Mu: What was the last decision?';
++  const primary = '[12:00] [typed] TestUser: What was the last decision?';
 +  const earlier = '【QQ私聊 Alice】： #341 Earlier in the same batch';
 +  const header = '[2 new events]\n';
 +  const frame = functionResult('evf_43', header + earlier + '\n' + primary, { frame: { events: [
@@ -526,18 +528,593 @@ index 0000000..dfc501d
 +  assert.deepEqual(result[1 + turn1.length + turn2.length].context, { ephemeral: true });
 +  assert.deepEqual(result.slice(1 + turn1.length + turn2.length + 1), turn3);
 +});
++
++test('extractPrunedTurns salvages private qq_send, pet_say and console_send replies by turn and filters group qq_send', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 2, prune_chunk_size: 4, always_prune: true });
++  await f.mock([
++    'import json, sys',
++    'request = json.load(sys.stdin)',
++    'expected = [',
++    '    {"user": "数据库索引怎么定？", "assistant": "用 SQLite FTS5 加 BM25。"},',
++    '    {"user": "桌宠配色记一下", "assistant": "薄荷绿小猫配色～"},',
++    '    {"user": "导出目录在哪？", "assistant": "export/coopanion-memory-palace"},',
++    '    {"user": "发个群通知", "assistant": ""},',
++    ']',
++    'assert request.get("pruned_turns") == expected, request.get("pruned_turns")',
++    'print(' + JSON.stringify(JSON.stringify(accepted)) + ')',
++  ].join('\n'));
++  const evf = (cursor: number, type: string, body: string, tags?: string[]) => {
++    const call = `evf_${cursor}`;
++    const header = '[1 new event]\n';
++    return [
++      functionCall(call, 'external_event_frame', '{}'),
++      functionResult(call, header + body, {
++        frame: { events: [{ cursor, ts: '', type, source: 'test', start: header.length, chars: body.length, ...(tags ? { tags } : {}) }] },
++      }),
++    ];
++  };
++  const outbound: ContextRecord[] = [
++    message('system', 'System'),
++    ...evf(1, 'qq.message', '【QQ私聊 21:01 测试用户】：#1 数据库索引怎么定？'),
++    functionCall('s1', 'qq_send', JSON.stringify({ to: 'private:synthetic', text: '用 SQLite FTS5 加 BM25。' })),
++    functionResult('s1', '已发送'),
++    ...evf(2, 'desktop-pet.message', '[21:02] [typed] 测试用户: 桌宠配色记一下'),
++    functionCall('s2', 'pet_say', JSON.stringify({ script: '【得意, 点头】薄荷绿小猫配色～' })),
++    functionResult('s2', '已开始显示'),
++    ...evf(3, 'console.message', '导出目录在哪？'),
++    functionCall('s3', 'console_send', JSON.stringify({ text: 'export/coopanion-memory-palace' })),
++    functionResult('s3', '[sent]'),
++    ...evf(4, 'qq.message', '【QQ私聊 21:04 测试用户】：#4 发个群通知'),
++    functionCall('s4', 'qq_send', JSON.stringify({ to: 'group:999999', text: '群聊内容不得打捞' })),
++    functionResult('s4', '已发送'),
++    ...evf(5, 'gaming.observation', '- Playing game', ['snapshot']),
++    functionCall('s5', 'pet_say', JSON.stringify({ script: '【开心】观测回复不得打捞' })),
++    functionResult('s5', '已开始显示'),
++    ...evf(6, 'qq.message', '【QQ私聊 21:06 测试用户】：#6 保留轮 1'),
++    functionCall('s6', 'qq_send', JSON.stringify({ to: 'private:synthetic', text: '保留回复 1' })),
++    functionResult('s6', '已发送'),
++    ...evf(7, 'qq.message', '【QQ私聊 21:07 测试用户】：#7 刚才定的索引和配色是啥？'),
++  ];
++  const result = await applyMemoryPalaceHook(outbound, { runId: 'r-salvage' });
++  assert.deepEqual(validatePairing(result), []);
++  assert.ok(result.some(r => r.context.ephemeral && itemText(r.item) === text));
++});
++
++test('fold only completed large results on a miss, preserving call IDs, exact limits and active continuation', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6 });
++  await f.response({ accepted: false });
++  const history = [
++    message('user', 'Check these'),
++    functionCall('w', 'webpro_search', '{}'), functionCall('r', 'read_file', '{}'),
++    functionResult('r', '文'.repeat(1501)), functionResult('w', 'a'.repeat(3200)),
++    functionCall('g', 'grep_files', '{}'), functionResult('g', 'b'.repeat(1500)),
++    message('assistant', 'Final answer'),
++  ];
++  const active = [
++    message('user', 'Continue'), functionCall('a', 'grep_files', '{}'), functionResult('a', 'c'.repeat(4500)),
++  ];
++  const outbound = [...history, ...active];
++  const before = structuredClone(outbound);
++  const result = await applyMemoryPalaceHook(outbound);
++  assert.deepEqual(outbound, before);
++  assert.deepEqual(validatePairing(result), []);
++  assert.deepEqual(result.slice(history.length), active);
++  assert.equal(itemText(result[3].item), '[已折叠: read_file 返回 1501 字符]');
++  assert.equal(itemText(result[4].item), '[已折叠: webpro_search 返回 3200 字符]');
++  assert.deepEqual(result.slice(5, 8), history.slice(5));
++  assert.deepEqual(result.slice(0, 3), history.slice(0, 3));
++});
++
++test('fold reasoning and tool history into a byte-identical wire prefix across a hit and a miss', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6 });
++  const thinking = (id: string) => record({
++    type: 'reasoning', id, summary: [], content: [{ type: 'reasoning_text', text: id }],
++  }, { responseId: id });
++  const past = [
++    message('system', 'System'), ...buildChatTurn(0, { withReply: false }), thinking('rs_old'),
++    functionCall('g', 'grep_files', '{}'), functionResult('g', 'x'.repeat(2000)),
++    message('assistant', 'Final'), ...Array.from({ length: 8 }, (_, i) => buildChatTurn(i + 1)).flat(),
++  ];
++  const active = [
++    ...buildChatTurn(9, { withReply: false }), thinking('rs_active'),
++    functionCall('r', 'read_file', '{}'), functionResult('r', 'y'.repeat(2400)),
++  ];
++  await f.response(accepted);
++  const first = await applyMemoryPalaceHook([...past, ...active]);
++  const cut = first.findIndex(entry => entry.context.ephemeral);
++  assert.equal(cut, past.length - 1);
++  assert.deepEqual(first.slice(cut + 1), active);
++  assert.equal(itemText(first[5].item), '[已折叠: grep_files 返回 2000 字符]');
++  assert.equal(itemText(first[6].item), 'Final');
++  const wire = (context: ContextRecord[]) => nativeChatInput({ model: 'test-model' }, { context });
++  const firstWire = wire(first);
++  const injection = firstWire.findIndex(m => m.content === text);
++  assert.ok(injection > 0);
++  const prefix = firstWire.slice(0, injection);
++  assert.ok(prefix.length > 0 && prefix.every(m => !m.reasoning_content));
++  assert.ok(firstWire.some(m => m.reasoning_content === 'rs_active'));
++
++  await f.response({ accepted: false });
++  const next = await applyMemoryPalaceHook([
++    ...past, ...active, message('assistant', 'Done'), ...buildChatTurn(10, { withReply: false }),
++  ]);
++  assert.deepEqual(validatePairing(next), []);
++  assert.equal(JSON.stringify(next.slice(0, cut)), JSON.stringify(first.slice(0, cut)));
++  assert.equal(JSON.stringify(wire(next).slice(0, prefix.length)), JSON.stringify(prefix));
++  assert.ok(next.every(r => r.item.type !== 'reasoning' && !r.context.ephemeral));
++  assert.ok(next.some(r => itemText(r.item) === '[已折叠: read_file 返回 2400 字符]'));
++});
++
++test('fold away completed observation turns and only the non-chat parts of mixed frames', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6 });
++  await f.response(accepted);
++  const chat = 'Real chat '.repeat(180);
++  const header = '[2 new events]\n';
++  const snapshot = 'screen snapshot';
++  const events = [
++    { cursor: 7, ts: '', type: 'gaming.observation', source: 'gaming', start: header.length, chars: snapshot.length },
++    { cursor: 8, ts: '', type: 'qq.message', source: 'qqbot', start: header.length + snapshot.length + 1, chars: chat.length },
++  ];
++  const mixed = [
++    functionCall('mix', 'external_event_frame', '{}'),
++    functionResult('mix', header + snapshot + '\n' + chat, { frame: { events } }),
++    message('assistant', 'Reply'),
++  ];
++  const active = buildChatTurn(4, { withReply: false });
++  const outbound = [
++    ...buildChatTurn(1, { snapshotOnly: true }),
++    ...mixed,
++    message('user', snapshot, { frame: { events: [{ ...events[0], start: 0 }] } }),
++    message('assistant', 'Snapshot reaction'),
++    ...active,
++  ];
++  const before = structuredClone(outbound);
++  const result = await applyMemoryPalaceHook(outbound);
++  assert.deepEqual(outbound, before);
++  assert.deepEqual(validatePairing(result), []);
++  assert.equal(result.length, mixed.length + 1 + active.length);
++  assert.strictEqual(result[0], mixed[0]);
++  assert.equal(itemText(result[1].item), '[1 new event]\n' + chat);
++  assert.deepEqual(result[1].context.frame?.events, [{ ...events[1], start: '[1 new event]\n'.length }]);
++  assert.strictEqual(result[2], mixed[2]);
++  assert.ok(result[3].context.ephemeral);
++  assert.deepEqual(result.slice(4), active);
++});
++
++test('fold skips incomplete turns without pinning later completed history or changing live snapshots', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 10, prune_chunk_size: 6 });
++  const interrupted = [
++    message('user', 'Partial'),
++    functionCall('i', 'read_file', '{}', { responseStatus: 'incomplete' }),
++    functionResult('i', 'x'.repeat(1600)),
++  ];
++  const done = [
++    message('user', 'Done'), functionCall('d', 'read_file', '{}'), functionResult('d', 'y'.repeat(1700)),
++  ];
++  const snapshot = buildChatTurn(4, { snapshotOnly: true, withReply: false });
++  const result = await applyMemoryPalaceHook([...interrupted, ...done, ...snapshot]);
++  assert.deepEqual(result.slice(0, 3), interrupted);
++  assert.equal(itemText(result[5].item), '[已折叠: read_file 返回 1700 字符]');
++  assert.deepEqual(result.slice(6), snapshot);
++  assert.deepEqual(validatePairing(result), []);
++});
++
++test('fold strips inline reasoning on completed assistant items without mutating the original reply', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 10 });
++  const answer = message('assistant', 'Visible reply');
++  const extra = { ...answer, item: { ...answer.item, reasoning: 'hidden', reasoning_content: 'hidden' } };
++  const live = [message('user', 'Next'), functionCall('open', 'read_file', '{}')];
++  await f.response({ accepted: false });
++  const result = await applyMemoryPalaceHook([message('user', 'Hi'), extra, ...live]);
++  assert.deepEqual(result[1], answer);
++  assert.equal(extra.item.reasoning, 'hidden');
++  assert.deepEqual(result.slice(2), live);
++});
++
++test('fold keeps the same placeholder when an opt-out miss retains the previous chunk', async t => {
++  const f = await fixture(t);
++  await f.configure({ recent_window_turns: 2, prune_chunk_size: 1, always_prune: false });
++  const previous = [
++    message('user', 'First'), functionCall('g', 'grep_files', '{}'), functionResult('g', 'x'.repeat(1501)),
++    message('assistant', 'Done'), message('user', 'Second'),
++  ];
++  await f.response(accepted);
++  const hit = await applyMemoryPalaceHook(previous);
++  assert.equal(itemText(hit[2].item), '[已折叠: grep_files 返回 1501 字符]');
++  await f.response({ accepted: false });
++  const miss = await applyMemoryPalaceHook([...previous, message('assistant', 'OK'), message('user', 'Third')]);
++  assert.deepEqual(miss.slice(0, 4), hit.slice(0, 4));
++});
++
++test('startup incremental index triggers once per runId in background without blocking and passes exclude-run', async t => {
++  const f = await fixture(t);
++  const work = join(f.config, '..');
++  const scriptDir = join(work, 'scripts', 'phase2');
++  const marker = join(work, 'sync-invocations.jsonl');
++  const runsDir = join(work, 'runs');
++  const corpusMessages = join(work, 'corpus', 'messages.jsonl');
++  await mkdir(scriptDir, { recursive: true });
++  await mkdir(runsDir, { recursive: true });
++  await writeFile(join(scriptDir, 'incremental_index.py'), [
++    'import json, sys, time',
++    'time.sleep(0.25)',
++    `with open(${JSON.stringify(marker)}, "a", encoding="utf-8") as stream:`,
++    '    stream.write(json.dumps(sys.argv[1:]) + "\\n")',
++    'print(json.dumps({"status": "rebuilt"}))',
++  ].join('\n'));
++  await f.response({ accepted: false });
++  await f.configure({
++    startup_incremental_index: true,
++    runs_root: runsDir,
++    corpus_messages_path: corpusMessages,
++    incremental_date_from: '2026-01-01',
++    recent_window_turns: 10,
++  });
++
++  const events: unknown[] = [];
++  const log = { emit: (...args: unknown[]) => events.push(args[2]) };
++  const snapshotOnly = buildChatTurn(1, { snapshotOnly: true, withReply: false });
++  const t0 = performance.now();
++  await applyMemoryPalaceHook(snapshotOnly, { log: log as any, runId: 'r-20260105-080000-aa01' });
++  const elapsedMs = performance.now() - t0;
++  // Background spawn must return immediately without awaiting the 250ms child.
++  assert.ok(elapsedMs < 200, `expected non-blocking startup trigger, took ${elapsedMs}ms`);
++
++  // Second invocation in the same runId must NOT re-trigger startup sync.
++  await applyMemoryPalaceHook(snapshotOnly, { log: log as any, runId: 'r-20260105-080000-aa01' });
++  // A different runId (next restart) MUST trigger once more.
++  await applyMemoryPalaceHook(snapshotOnly, { log: log as any, runId: 'r-20260106-080000-bb02' });
++
++  const { readFile } = await import('node:fs/promises');
++  let lines: string[] = [];
++  for (let i = 0; i < 40; i++) {
++    try {
++      lines = (await readFile(marker, 'utf8')).trim().split('\n').filter(Boolean);
++      if (lines.length >= 2) break;
++    } catch { /* wait for background child */ }
++    await new Promise(r => setTimeout(r, 50));
++  }
++  assert.equal(lines.length, 2);
++  const parsed = lines.map(line => JSON.parse(line) as string[]).sort((a, b) => a.at(-1)!.localeCompare(b.at(-1)!));
++  assert.deepEqual(parsed[0], [
++    '--runs-root', runsDir,
++    '--corpus', join(work, 'corpus'),
++    '--store-root', join(work, 'index'),
++    '--folder-date-from', '2026-01-01',
++    '--exclude-run', 'r-20260105-080000-aa01',
++  ]);
++  assert.deepEqual(parsed[1], [
++    '--runs-root', runsDir,
++    '--corpus', join(work, 'corpus'),
++    '--store-root', join(work, 'index'),
++    '--folder-date-from', '2026-01-01',
++    '--exclude-run', 'r-20260106-080000-bb02',
++  ]);
++  assert.equal(events.filter((e: any) => e?.event === 'memory_palace_startup_sync').length, 2);
++});
++
++test('startup incremental index is opt-in, validates config, and fails open on spawn error', async t => {
++  const f = await fixture(t);
++  const work = join(f.config, '..');
++  const scriptDir = join(work, 'scripts', 'phase2');
++  const marker = join(work, 'optin-marker.txt');
++  await mkdir(scriptDir, { recursive: true });
++  await writeFile(join(scriptDir, 'incremental_index.py'), `open(${JSON.stringify(marker)}, "w").write("ran")\n`);
++  await f.response(accepted);
++
++  const outbound = [message('system', 'System'), message('user', 'Hi')];
++  // Invalid non-boolean startup_incremental_index rejects settings safely (fail-open).
++  await f.configure({ startup_incremental_index: 'yes', runs_root: work });
++  assert.strictEqual(await applyMemoryPalaceHook(outbound, { runId: 'r-20260107-080000-cc01' }), outbound);
++
++  // Enabled RAG without runs_root skips startup sync without breaking RAG injection.
++  await f.configure({ startup_incremental_index: true });
++  const injected = await applyMemoryPalaceHook(outbound, { runId: 'r-20260107-080000-cc02' });
++  assert.ok(injected.some(r => r.context.ephemeral && itemText(r.item) === text));
++
++  // Missing python_exe during startup sync fails open cleanly without throwing.
++  await f.configure({
++    startup_incremental_index: true,
++    runs_root: work,
++    python_exe: 'mp-nonexistent-startup-sync-python',
++  });
++  const res = await applyMemoryPalaceHook(outbound, { runId: 'r-20260107-080000-cc03' });
++  assert.strictEqual(res, outbound);
++
++  await new Promise(r => setTimeout(r, 120));
++  const { readFile } = await import('node:fs/promises');
++  await assert.rejects(readFile(marker, 'utf8'));
++});
++
++type SyncLog = {
++  event: string;
++  data: { code: string; attempt: number; elapsedMs: number };
++};
++
++async function syncFixture(t: TestContext, script: string) {
++  const f = await fixture(t);
++  const work = join(f.config, '..');
++  const scripts = join(work, 'scripts', 'phase2');
++  const runs = join(work, 'synthetic-runs');
++  await mkdir(scripts, { recursive: true });
++  await mkdir(runs, { recursive: true });
++  await writeFile(join(scripts, 'incremental_index.py'), script);
++  const events: SyncLog[] = [];
++  const log = { emit: (...args: unknown[]) => events.push(args[2] as SyncLog) };
++  const invoke = (runId?: string) => applyMemoryPalaceHook([], { runId, log: log as any });
++  const configure = (extra = {}) => f.configure({ startup_incremental_index: true, runs_root: runs, ...extra });
++  const results = () => events.filter(e => e.event === 'memory_palace_startup_result').map(e => e.data);
++  const starts = () => events.filter(e => e.event === 'memory_palace_startup_sync');
++  const codes = async (count: number) => {
++    for (let i = 0; i < 200 && results().length < count; ++i) {
++      await new Promise(resolve => setTimeout(resolve, 25));
++    }
++    assert.equal(results().length, count);
++    assert.ok(events.every(e => Number.isFinite(e.data.elapsedMs) && e.data.elapsedMs >= 0));
++    assert.doesNotMatch(JSON.stringify(events), /synthetic-runs|secret-payload|r-2026|incremental_index\.py/);
++    return results().map(e => e.code);
++  };
++  return { configure, invoke, results, starts, codes, work };
++}
++
++test('startup refuses missing or invalid run IDs, invalid dates and divergent corpus paths before spawn', async t => {
++  const f = await syncFixture(t, 'raise SystemExit(7)');
++  await f.configure();
++  await f.invoke();
++  await f.invoke('not-a-run');
++  await f.invoke('r-20260230-090000-test');
++  const id = 'r-20260201-090000-test';
++  await f.configure({ incremental_date_from: '2026-02-31' });
++  await f.invoke(id);
++  await f.configure({ incremental_date_to: 'tomorrow' });
++  await f.invoke(id);
++  await f.configure({ corpus_root: join(f.work, 'one'), corpus_messages_path: join(f.work, 'two', 'messages.jsonl') });
++  await f.invoke(id);
++  await f.configure({ corpus_messages_path: join(f.work, 'one', 'different.jsonl') });
++  await f.invoke(id);
++  assert.deepEqual(await f.codes(7), [
++    'invalid_run_id', 'invalid_run_id', 'invalid_run_id', 'invalid_date', 'invalid_date',
++    'invalid_corpus', 'invalid_corpus',
++  ]);
++  assert.equal(f.starts().length, 0);
++});
++
++test('startup ENOENT is observable without a false started event and stops after one retry', async t => {
++  const f = await syncFixture(t, 'raise SystemExit(7)');
++  await f.configure({ python_exe: join(f.work, 'missing-secret-payload.exe') });
++  const id = 'r-20260202-090000-test';
++  await Promise.all([f.invoke(id), f.invoke(id), f.invoke(id)]);
++  assert.deepEqual(await f.codes(2), ['ENOENT', 'ENOENT']);
++  await f.invoke(id);
++  await new Promise(resolve => setTimeout(resolve, 650));
++  assert.equal(f.starts().length, 0);
++  assert.deepEqual(f.results().map(e => e.attempt), [1, 2]);
++});
++
++test('startup retries a busy lock once, then reuses the successful result', async t => {
++  const f = await syncFixture(t, [
++    'import json, pathlib, sys',
++    'print("secret-payload", file=sys.stderr)',
++    'marker = pathlib.Path("busy-once")',
++    'busy = not marker.exists()',
++    'if busy: marker.touch()',
++    'print(json.dumps({"status": "skipped_locked" if busy else "rebuilt", "detail": "secret-payload"}))',
++  ].join('\n'));
++  await f.configure();
++  const id = 'r-20260203-090000-test';
++  await Promise.all([f.invoke(id), f.invoke(id)]);
++  assert.deepEqual(await f.codes(1), ['skipped_locked']);
++  await f.invoke(id);
++  assert.deepEqual(await f.codes(2), ['skipped_locked', 'rebuilt']);
++  assert.deepEqual(f.results().map(e => e.attempt), [1, 2]);
++  await f.invoke(id);
++  await new Promise(resolve => setTimeout(resolve, 100));
++  assert.equal(f.starts().length, 2);
++});
++
++test('startup never logs raw stderr, unknown status or excessive output', async t => {
++  const f = await syncFixture(t, [
++    'import json, sys',
++    'print("secret-payload", file=sys.stderr)',
++    'if sys.argv[-1].endswith("fail"): raise SystemExit(2)',
++    'if sys.argv[-1].endswith("huge"): print("x" * 70000)',
++    'print(json.dumps({"status": "rebuilt" if sys.argv[-1].endswith("huge") else "secret-payload"}))',
++  ].join('\n'));
++  await f.configure();
++  await f.invoke('r-20260204-090000-fail');
++  assert.deepEqual(await f.codes(2), ['exit_2', 'exit_2']);
++  await f.invoke('r-20260204-090000-bad');
++  await f.invoke('r-20260204-090000-huge');
++  assert.deepEqual((await f.codes(6)).slice(2), Array(4).fill('bad_output'));
++  assert.equal(f.starts().length, 6);
++});
++
++test('startup admits a corrected configuration and shares its explicit corpus root with search', async t => {
++  const f = await fixture(t);
++  const work = join(f.config, '..');
++  const scripts = join(work, 'scripts', 'phase2');
++  const corpus = join(work, 'synthetic corpus');
++  await mkdir(scripts, { recursive: true });
++  await writeFile(join(scripts, 'incremental_index.py'), [
++    'import json, sys',
++    'assert sys.argv[sys.argv.index("--corpus") + 1] == ' + JSON.stringify(corpus),
++    'print(json.dumps({"status": "up_to_date"}))',
++  ].join('\n'));
++  await f.mock([
++    'import json, sys',
++    'assert json.load(sys.stdin)["corpus_messages_path"] == ' + JSON.stringify(join(corpus, 'messages.jsonl')),
++    'print(' + JSON.stringify(JSON.stringify(accepted)) + ')',
++  ].join('\n'));
++  const fields = { startup_incremental_index: true, runs_root: join(work, 'runs'), corpus_root: corpus };
++  const events: SyncLog[] = [];
++  const log = { emit: (...args: unknown[]) => events.push(args[2] as SyncLog) };
++  const opts = { runId: 'r-20260205-090000-test', log: log as any };
++  await f.configure({ ...fields, incremental_date_from: '2025-02-29' });
++  await applyMemoryPalaceHook([], opts);
++  await f.configure(fields);
++  const result = await applyMemoryPalaceHook([message('user', 'synthetic')], opts);
++  assert.ok(result.some(r => r.context.ephemeral && itemText(r.item) === text));
++  const codes = () => events.filter(e => e.event === 'memory_palace_startup_result').map(e => e.data.code);
++  for (let i = 0; i < 100 && codes().length < 2; ++i) await new Promise(resolve => setTimeout(resolve, 25));
++  assert.deepEqual(codes(), ['invalid_date', 'up_to_date']);
++});
++
++test('startup kills a stuck child, reports timeout and retries at most once', async t => {
++  const f = await syncFixture(t, [
++    'import pathlib, time',
++    'time.sleep(1.2)',
++    'pathlib.Path("late-write").touch()',
++    'print("{\\"status\\":\\"rebuilt\\"}")',
++  ].join('\n'));
++  const id = 'r-20260206-090000-test';
++  await f.configure({ startup_timeout_ms: 150 });
++  await f.invoke(id);
++  assert.deepEqual(await f.codes(1), ['timeout']);
++  assert.deepEqual(await f.codes(2), ['timeout', 'timeout']);
++  await f.invoke(id);
++  // A timer that only reports failure but leaves Python running would write the marker.
++  await new Promise(resolve => setTimeout(resolve, 1400));
++  const { readFile } = await import('node:fs/promises');
++  await assert.rejects(readFile(join(f.work, 'late-write')), { code: 'ENOENT' });
++  assert.deepEqual(f.results().map(e => e.attempt), [1, 2]);
++  assert.equal(f.starts().length, 2);
++});
++
++test('startup allows a later request to retry after two busy locks and a cooldown', async t => {
++  const f = await syncFixture(t, [
++    'import json, pathlib',
++    'markers = [pathlib.Path("busy-one"), pathlib.Path("busy-two")]',
++    'remaining = next((p for p in markers if not p.exists()), None)',
++    'if remaining: remaining.touch()',
++    'print(json.dumps({"status": "skipped_locked" if remaining else "rebuilt"}))',
++  ].join('\n'));
++  const id = 'r-20260207-090000-test';
++  await f.configure();
++  await f.invoke(id);
++  assert.deepEqual(await f.codes(2), ['skipped_locked', 'skipped_locked']);
++  await f.invoke(id);
++  await new Promise(resolve => setTimeout(resolve, 5100));
++  assert.equal(f.starts().length, 2);
++  await Promise.all([f.invoke(id), f.invoke(id)]);
++  assert.deepEqual(await f.codes(3), ['skipped_locked', 'skipped_locked', 'rebuilt']);
++  assert.equal(f.starts().length, 3);
++});
++
++test('startup accepts unset date filters from the example and rejects invalid timeouts', async t => {
++  const f = await syncFixture(t, [
++    'import json, sys',
++    'assert "--folder-date-from" not in sys.argv and "--folder-date-to" not in sys.argv',
++    'print(json.dumps({"status": "up_to_date"}))',
++  ].join('\n'));
++  const id = 'r-20260208-090000-test';
++  await f.configure({ startup_timeout_ms: 0 });
++  await f.invoke(id);
++  await f.configure({ startup_timeout_ms: 120001 });
++  await f.invoke(id);
++  await f.configure({ incremental_date_from: null, incremental_date_to: null, startup_timeout_ms: 90000 });
++  await f.invoke(id);
++  assert.deepEqual(await f.codes(3), ['invalid_timeout', 'invalid_timeout', 'up_to_date']);
++  assert.equal(f.starts().length, 1);
++});
++
++test('search uses corpus_root even when startup syncing is disabled', async t => {
++  const f = await fixture(t);
++  const corpus = join(f.config, '..', 'other corpus');
++  await f.configure({ corpus_root: corpus, startup_incremental_index: false });
++  await f.mock([
++    'import json, sys',
++    'assert json.load(sys.stdin)["corpus_messages_path"] == ' + JSON.stringify(join(corpus, 'messages.jsonl')),
++    'print(' + JSON.stringify(JSON.stringify(accepted)) + ')',
++  ].join('\n'));
++  const result = await applyMemoryPalaceHook([message('user', 'synthetic')], { runId: 'r-20260209-090000-test' });
++  assert.ok(result.some(r => r.context.ephemeral && itemText(r.item) === text));
++});
++
++test('personal memory checks the stored sender after append, reload and restart', async t => {
++  const f = await fixture(t);
++  await f.configure({ private_peer: 'private:owner' });
++  await f.response(accepted);
++  const store = new JsonlEventStore({ dataDir: f.work, run: 'r-20261210-100000-aaaa' });
++  const session = new SessionLog(f.work);
++  const base = { ts: '2026-12-10T10:00:00+08:00', type: 'qq.message', source: 'qqbot', origin: 'external' as const, text: 'hello' };
++  const input = (senderKey?: string, conv?: string) => {
++    const { cursor, ts, type, source } = store.append({ ...base, senderKey, meta: { conv } });
++    const ref = { cursor, ts, type, source, start: 14, chars: 5 };
++    const id = 'evf_' + cursor;
++    return [functionCall(id, 'external_event_frame', '{}'),
++      functionResult(id, '[1 new event]\nhello', { frame: { events: [ref] } })];
++  };
++  const hasMemory = async (records: readonly ContextRecord[], reader = store) => {
++    const result = await applyMemoryPalaceHook([...records], { runId: 'pilot', store: reader });
++    assert.ok(!JSON.stringify(records).includes('private:'));
++    assert.ok(!JSON.stringify(result).includes('private:'));
++    return result.some(entry => entry.context.ephemeral && itemText(entry.item) === text);
++  };
++  const system = message('system', 'fixture');
++  for (const sender of ['private:other', 'group:fixture', undefined]) {
++    assert.equal(await hasMemory([system, ...input(sender)]), false);
++  }
++  assert.equal(await hasMemory([system, ...input('private:owner', 'private:other')]), false);
++  assert.equal(await hasMemory([system, ...input('private:owner'), ...input('group:fixture')]), false);
++  const old = input('private:other');
++  const owner = input('private:owner');
++  for (const entry of [system, ...owner]) session.append(entry);
++  assert.equal(await hasMemory(session.records), true);
++  session.load();
++  assert.equal(await hasMemory(session.records), true);
++  const next = new JsonlEventStore({ dataDir: f.work, run: 'r-20261211-100000-bbbb' });
++  assert.equal(await hasMemory(session.records, next), true);
++  assert.equal(await hasMemory([system, ...old, message('assistant', 'done'), message('user', 'new question')]), true);
++  const missing = await applyMemoryPalaceHook([system, ...owner], { runId: 'pilot' });
++  assert.ok(!missing.some(entry => entry.context.ephemeral));
++});
++
++test('only verified private turns enter cross-window salvage', async t => {
++  const f = await fixture(t);
++  await f.configure({ private_peer: 'private:owner' });
++  await f.mock([
++    'import json, sys',
++    'req = json.load(sys.stdin)',
++    'assert req["pruned_turns"] == [{"user":"safe topic","assistant":"safe answer"}]',
++    'assert "foreign" not in str(req)',
++    'print(' + JSON.stringify(JSON.stringify(accepted)) + ')',
++  ].join('\n'));
++  const store = new JsonlEventStore({ dataDir: f.work, run: 'r-20261210-100000-aaaa' });
++  const session = new SessionLog(f.work);
++  session.append(message('system', 'fixture'));
++  for (const [senderKey, question] of [['private:other', 'foreign topic'], ['private:owner', 'safe topic']]) {
++    const { type, cursor, source, ts } = store.append({ type: 'qq.message', source: 'qqbot',
++      text: question, ts: '2026-12-10T10:00:00+08:00', origin: 'external', senderKey });
++    const ref = { cursor, ts, type, source, start: 14, chars: question.length };
++    session.append(functionCall('evf_' + cursor, 'external_event_frame', '{}'));
++    session.append(functionResult('evf_' + cursor, '[1 new event]\n' + question, { frame: { events: [ref] } }));
++    session.append(message('assistant', question === 'safe topic' ? 'safe answer' : 'foreign answer'));
++  }
++  session.append(functionCall('q', 'qq_send', JSON.stringify({ to: 'private:other', text: 'foreign reply' })));
++  session.append(functionResult('q', 'ok'));
++  session.append(message('user', 'latest'));
++  session.load();
++  const result = await applyMemoryPalaceHook([...session.records], { runId: 'pilot', store });
++  assert.ok(result.some(r => r.context.ephemeral && itemText(r.item) === text));
++});
 diff --git a/src/core/memory_palace_hook.ts b/src/core/memory_palace_hook.ts
 new file mode 100644
-index 0000000..a297c4d
+index 0000000..b584149
 --- /dev/null
 +++ b/src/core/memory_palace_hook.ts
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,761 @@
 +import { spawn } from 'node:child_process';
 +import { readFile } from 'node:fs/promises';
-+import { join } from 'node:path';
-+import { itemText, message, type ContextRecord } from '../protocol/open-responses/context.ts';
-+import { EVENT_FRAME_HEADER_RE } from './markers.ts';
-+import type { Logger } from './types.ts';
++import { dirname, isAbsolute, join, resolve } from 'node:path';
++import { itemText, message, withText, type ContextRecord } from '../protocol/open-responses/context.ts';
++import { EVENT_FRAME_HEADER_RE, eventFrameHeader } from './markers.ts';
++import type { EventStoreReader, Logger } from './types.ts';
 +
 +const EVENT_FRAME = 'external_event_frame';
 +const QQ_ENVELOPE = /^【QQ私聊(?:[ \t][^】\r\n]*)?】[ \t]*[：:][ \t]*(?:#[0-9]+(?=\s|$)[ \t]*)?/;
@@ -546,8 +1123,12 @@ index 0000000..a297c4d
 +const CHAT_EVENT_TYPES = new Set([
 +  'qq.message', 'desktop-pet.message', 'wechat.message', 'desktop-pet.answer', 'console.message',
 +]);
++const PET_STAGE_CUE = /^【[^】\r\n]{1,24}】\s*/;
++const MAX_HISTORY_OUTPUT_CHARS = 1500;
 +const MAX_PRUNED_TURNS = 18;
 +const MAX_PRUNED_TURN_FIELD_CHARS = 400;
++const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
++const startupSyncRuns = new Map<string, 'pending' | 'succeeded' | 'failed' | { retryAt: number }>();
 +
 +interface PrunedTurn {
 +  user: string;
@@ -555,6 +1136,8 @@ index 0000000..a297c4d
 +}
 +
 +interface HookSettings {
++  private_peer?: string;
++  history_messages?: string;
 +  enabled: boolean;
 +  max_injection_chars: number;
 +  recent_window_turns: number;
@@ -567,6 +1150,12 @@ index 0000000..a297c4d
 +  repo_root: string;
 +  store_root: string;
 +  corpus_messages_path?: string;
++  startup_incremental_index?: boolean;
++  startup_timeout_ms?: number;
++  runs_root?: string;
++  corpus_root?: string;
++  incremental_date_from?: string | null;
++  incremental_date_to?: string | null;
 +}
 +
 +interface BridgeResult {
@@ -579,8 +1168,37 @@ index 0000000..a297c4d
 +}
 +
 +interface HookOptions {
++  store?: Pick<EventStoreReader, 'get'>;
 +  log?: Pick<Logger, 'emit'>;
 +  runId?: string;
++}
++
++// SessionLog clones records when appending and deserializes them on restart.
++// The cursor survives both operations. Resolve only the turns we actually use.
++function isPersonalTurn(
++  records: readonly ContextRecord[], owner: string, store: HookOptions['store'], eventIds: ReadonlySet<string>,
++): boolean {
++  for (const { item, context } of records) {
++    const refs = context.frame?.events;
++    if (!refs?.length) {
++      if (item.type === 'function_call_output' && eventIds.has(item.call_id)) return false;
++      continue;
++    }
++    for (const ref of refs) {
++      if (ref.type === 'wechat.message') return false;
++      if (ref.type !== 'qq.message') continue;
++      try {
++        const event = store?.get(ref.cursor);
++        if (!event || event.type !== ref.type || event.source !== ref.source || event.ts !== ref.ts) return false;
++        const keys = [event.senderKey, event.meta?.conv].filter((key): key is string =>
++          typeof key === 'string' && (key.startsWith('private:') || key.startsWith('group:')));
++        if (!keys.length || keys.some(key => key !== owner)) return false;
++      } catch {
++        return false;
++      }
++    }
++  }
++  return true;
 +}
 +
 +function readSettings(raw: unknown): HookSettings | null {
@@ -595,17 +1213,155 @@ index 0000000..a297c4d
 +  ];
 +  if (!integers.every(n => Number.isSafeInteger(n) && n > 0)
 +      || typeof settings.always_prune !== 'boolean'
++      || (settings.startup_incremental_index !== undefined && typeof settings.startup_incremental_index !== 'boolean')
 +      || settings.max_injection_chars < 120 || settings.timeout_ms > 2_147_483_647
 +      || !Number.isFinite(settings.relevance_threshold) || settings.relevance_threshold < 0
 +      || ![settings.python_exe, settings.repo_root, settings.store_root].every(
 +        value => typeof value === 'string' && value.trim().length > 0,
 +      )) return null;
++  if (settings.private_peer !== undefined &&
++      (typeof settings.private_peer !== 'string' || !/^private:\S+$/.test(settings.private_peer))) return null;
++  if (settings.history_messages !== undefined && !settings.private_peer) return null;
++  if (settings.corpus_messages_path === undefined
++      && typeof settings.corpus_root === 'string' && isAbsolute(settings.corpus_root)) {
++    settings.corpus_messages_path = join(settings.corpus_root, 'messages.jsonl');
++  }
 +  return settings;
++}
++
++function validDate(value: unknown): boolean {
++  if (typeof value !== 'string' || !ISO_DATE_RE.test(value) || value.startsWith('0000')) return false;
++  const day = Date.parse(value + 'T00:00:00Z');
++  return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === value;
++}
++
++function spawnFailure(error: unknown): string {
++  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
++  return code === 'ENOENT' || code === 'EACCES' || code === 'EPERM' ? code : 'spawn_error';
++}
++
++// 同一 run 的并发请求合并。每轮至多自动重试一次，持续锁忙则等冷却后的下一次请求。
++function triggerStartupIncrementalIndex(
++  settings: HookSettings, runId: string, configPath: string, raw: string, log?: Pick<Logger, 'emit'>,
++): void {
++  if (settings.startup_incremental_index !== true) return;
++  const existing = startupSyncRuns.get(runId);
++  if (existing && (typeof existing === 'string' || performance.now() < existing.retryAt)) return;
++  const report = (code: string, attempt = 0, elapsedMs = 0) => {
++    const started = code === 'spawned';
++    const ok = started || code === 'rebuilt' || code === 'up_to_date';
++    try {
++      log?.emit?.(ok ? 'debug' : 'warn', 'Memory Palace startup sync', {
++        event: started ? 'memory_palace_startup_sync' : 'memory_palace_startup_result',
++        data: { code, attempt, elapsedMs },
++      });
++    } catch { /* 日志故障不能打断对话或重试。 */ }
++  };
++
++  const id = /^r-(\d{4})(\d{2})(\d{2})-(?:[01]\d|2[0-3])[0-5]\d[0-5]\d-[A-Za-z0-9]+$/.exec(runId);
++  if (!id || !validDate(id[1] + '-' + id[2] + '-' + id[3])) return report('invalid_run_id');
++  const { incremental_date_from: from, incremental_date_to: to, startup_timeout_ms: timeoutMs = 90_000 } = settings;
++  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000) return report('invalid_timeout');
++  if ((from != null && !validDate(from)) || (to != null && !validDate(to))
++      || (from && to && from > to)) return report('invalid_date');
++  const root = settings.runs_root;
++  if (typeof root !== 'string' || !isAbsolute(root) || !isAbsolute(settings.repo_root)
++      || !isAbsolute(settings.store_root)) return report('invalid_root');
++  const messages = settings.corpus_messages_path;
++  if (messages !== undefined && (typeof messages !== 'string' || !isAbsolute(messages))) {
++    return report('invalid_corpus');
++  }
++  const corpus = settings.corpus_root ?? (messages ? dirname(messages) : join(dirname(settings.store_root), 'corpus'));
++  if (typeof corpus !== 'string' || !isAbsolute(corpus)
++      || (messages && resolve(messages) !== resolve(corpus, 'messages.jsonl'))) return report('invalid_corpus');
++
++  const args = [
++    '-B', join(settings.repo_root, 'scripts', 'phase2', 'incremental_index.py'),
++    '--runs-root', root, '--corpus', corpus, '--store-root', settings.store_root,
++  ];
++  if (from) args.push('--folder-date-from', from);
++  if (to) args.push('--folder-date-to', to);
++  if (settings.private_peer) args.push('--profile', configPath);
++  args.push('--exclude-run', runId);
++
++  const launch = (attempt: number) => {
++    const start = performance.now();
++    const elapsed = () => Math.round(performance.now() - start);
++    let settled = false;
++    let deadline: ReturnType<typeof setTimeout> | undefined;
++    const finish = (code: string) => {
++      if (settled) return; // spawn 失败可以先发 error，随后再发 close。
++      settled = true;
++      clearTimeout(deadline);
++      report(code, attempt, elapsed());
++      if (code === 'rebuilt' || code === 'up_to_date') {
++        startupSyncRuns.set(runId, 'succeeded');
++      } else if (attempt === 1) {
++        setTimeout(async () => {
++          // 关闭开关或切换配置后，不再按旧路径启动。
++          try {
++            if (hookConfigPath() === configPath && await readFile(configPath, 'utf8') === raw) {
++              launch(2);
++              return;
++            }
++          } catch { /* 配置不可读时取消重试。 */ }
++          startupSyncRuns.delete(runId);
++          report('retry_cancelled', 2, elapsed());
++        }, code === 'skipped_locked' ? 2_000 : 500).unref();
++      } else if (code === 'skipped_locked') {
++        startupSyncRuns.set(runId, { retryAt: performance.now() + 5_000 });
++      } else {
++        startupSyncRuns.set(runId, 'failed');
++      }
++    };
++
++    try {
++      const child = spawn(settings.python_exe, args, {
++        cwd: settings.repo_root, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
++      });
++      child.once('spawn', () => report('spawned', attempt, elapsed()));
++      child.once('error', error => finish(spawnFailure(error)));
++      deadline = setTimeout(() => {
++        child.kill('SIGKILL');
++        finish('timeout');
++      }, timeoutMs).unref();
++      // 只接受 CLI 的有限状态码，丢弃其余字段、过量输出和原始错误信息。
++      const chunks: Buffer[] = [];
++      let bytes = 0;
++      child.stdout.on('data', (chunk: Buffer) => {
++        bytes += chunk.length;
++        if (bytes <= 8192) chunks.push(chunk);
++      });
++      child.stdout.once('error', () => { bytes = Infinity; });
++      child.once('close', code => {
++        if (code !== 0) return finish(code === null ? 'terminated' : 'exit_' + code);
++        if (bytes > 8192) return finish('bad_output');
++        try {
++          const status = JSON.parse(Buffer.concat(chunks).toString('utf8'))?.status;
++          if (status === 'rebuilt' || status === 'up_to_date' || status === 'skipped_locked') return finish(status);
++        } catch { /* 缺失或损坏的响应也应可见。 */ }
++        finish('bad_output');
++      });
++      child.unref();
++      if ('unref' in child.stdout && typeof child.stdout.unref === 'function') child.stdout.unref();
++    } catch (error) {
++      finish(spawnFailure(error));
++    }
++  };
++
++  // pending 仅保留并发名额。只有真实 spawn 事件可发出启动日志，成功必须有 CLI 确认。
++  startupSyncRuns.set(runId, 'pending');
++  launch(1);
++}
++
++function hookConfigPath(): string {
++  return process.env.MP_P2_HOOK_CONFIG
++    || join(process.env.LOCALAPPDATA || '', 'Memory-Palace-Lite', 'phase2', 'config', 'hook-settings.json');
 +}
 +
 +function replacementBounds(records: readonly ContextRecord[], recentTurns: number, chunkSize: number) {
 +  let prefixEnd = 0;
-+  let uncertainStart = records.length;
++  const uncertain = new Set<number>();
 +  const tools = new Map<string, { index: number; kind: string }[]>();
 +  const eventIds = new Set<string>();
 +  const frameHasChat = new Map<string, boolean>();
@@ -614,11 +1370,11 @@ index 0000000..a297c4d
 +    if (context.head === true || role === 'system' || role === 'developer') prefixEnd = index + 1;
 +    const status = 'status' in item ? item.status : undefined;
 +    if ([status, context.responseStatus].some(value => value != null && value !== 'completed')) {
-+      uncertainStart = Math.min(uncertainStart, index);
++      uncertain.add(index);
 +    }
 +    if (item.type !== 'function_call' && item.type !== 'function_call_output') continue;
 +    if (!item.call_id) {
-+      uncertainStart = Math.min(uncertainStart, index);
++      uncertain.add(index);
 +      continue;
 +    }
 +    const group = tools.get(item.call_id) ?? [];
@@ -638,15 +1394,17 @@ index 0000000..a297c4d
 +    crossings[first + 1]++;
 +    crossings[group[group.length - 1].index + 1]--;
 +    if (group.length !== 2 || group[0].kind !== 'function_call' || group[1].kind !== 'function_call_output') {
-+      uncertainStart = Math.min(uncertainStart, first);
++      uncertain.add(first);
 +    }
 +  }
 +
-+  const starts: { index: number; safe: boolean; hasDialogue: boolean; hasNonChatFrame: boolean }[] = [];
++  const starts: { index: number; safe: boolean; incomplete: boolean; hasDialogue: boolean; hasNonChatFrame: boolean }[] = [];
++  let uncertainStart = records.length;
 +  let openCrossings = 0;
 +  let hasResponse = true;
 +  let prevResponseId: string | undefined;
 +  for (const [index, { item, context }] of records.entries()) {
++    if (uncertain.has(index)) uncertainStart = Math.min(uncertainStart, index);
 +    openCrossings += crossings[index];
 +    const role = item.type === 'message' ? item.role : undefined;
 +    const responseId = context.responseId;
@@ -660,7 +1418,7 @@ index 0000000..a297c4d
 +    const isInput = role === 'user' || isEventCall || isEventOutput;
 +    if (isInput) {
 +      if (hasResponse) {
-+        starts.push({ index, safe: openCrossings === 0 && !sameResponse, hasDialogue: false, hasNonChatFrame: false });
++        starts.push({ index, safe: openCrossings === 0 && !sameResponse, incomplete: false, hasDialogue: false, hasNonChatFrame: false });
 +      }
 +      const current = starts[starts.length - 1];
 +      if (role === 'user') {
@@ -682,6 +1440,7 @@ index 0000000..a297c4d
 +        else current.hasDialogue = true;
 +      }
 +    }
++    if (uncertain.has(index) && starts.length) starts[starts.length - 1].incomplete = true;
 +    hasResponse = !isInput;
 +  }
 +  const postPrefix = starts.filter(({ index }) => index >= prefixEnd);
@@ -695,12 +1454,92 @@ index 0000000..a297c4d
 +  const limit = Math.min(targetIndex, uncertainStart);
 +  const safeCuts = safeStarts.filter(({ index }) => index <= limit);
 +  if (!safeCuts.length) return null;
++  const end = safeCuts[safeCuts.length - 1].index;
++  const insertAt = safeStarts[safeStarts.length - 1].index;
 +  return {
 +    start: safeCuts[0].index,
-+    end: safeCuts[safeCuts.length - 1].index,
-+    insertAt: safeStarts[safeStarts.length - 1].index,
++    end,
++    turns: postPrefix,
++    insertAt,
++    frameHasChat,
 +    eventIds,
 +  };
++}
++
++// 混合帧只重排真实对话，保留原始信封和游标。索引失效时不猜测用户正文。
++function chatOnlyFrame(entry: ContextRecord): ContextRecord {
++  const events = entry.context.frame?.events;
++  if (!events?.length) return entry;
++  const chat = events.filter(isChatEvent);
++  if (!chat.length || chat.length === events.length) return entry;
++  const raw = itemText(entry.item);
++  let text = entry.item.type === 'function_call_output'
++    ? eventFrameHeader(chat.length) + '\n'
++    : raw.slice(0, events[0].start);
++  const refs = [];
++  for (const event of chat) {
++    const { start, chars } = event;
++    if (!Number.isInteger(start) || !Number.isInteger(chars) || start < 0 || chars < 1 || start + chars > raw.length) return entry;
++    if (refs.length) text += '\n';
++    refs.push({ ...event, start: text.length });
++    text += raw.slice(start, start + chars);
++  }
++  return { ...withText(entry, text), context: { ...entry.context, frame: { events: refs } } };
++}
++
++function foldOutput(entry: ContextRecord, name: string): ContextRecord {
++  const output = itemText(entry.item);
++  if (output.length <= MAX_HISTORY_OUTPUT_CHARS) return entry;
++  let chars = 0;
++  for (const _ of output) chars++;
++  return chars > MAX_HISTORY_OUTPUT_CHARS
++    ? withText(entry, `[已折叠: ${name} 返回 ${chars} 字符]`)
++    : entry;
++}
++
++function withoutReasoning(entry: ContextRecord): ContextRecord {
++  const item = entry.item as ContextRecord['item'] & { reasoning?: unknown; reasoning_content?: unknown };
++  if (!('reasoning' in item || 'reasoning_content' in item)) return entry;
++  const { reasoning: _reasoning, reasoning_content: _content, ...visible } = item;
++  return { ...entry, item: visible };
++}
++
++// 最后一个安全起点及其后的工具续调全部原样发送。仅改请求副本，不回写 session。
++function foldHistory(
++  records: readonly ContextRecord[], bounds: NonNullable<ReturnType<typeof replacementBounds>>,
++  from = bounds.end, to = bounds.insertAt,
++): ContextRecord[] {
++  const { turns, frameHasChat, eventIds } = bounds;
++  const history: ContextRecord[] = [];
++  const names = new Map<string, string>();
++  for (let i = 0; i + 1 < turns.length; i++) {
++    const turn = turns[i];
++    if (turn.index < from) continue;
++    if (turn.index >= to) break;
++    const next = turns[i + 1];
++    const end = next.index;
++    if (turn.incomplete || !turn.safe || !next.safe) {
++      for (let j = turn.index; j < end; j++) history.push(records[j]);
++      continue;
++    }
++    if (turn.hasNonChatFrame && !turn.hasDialogue) continue;
++    for (let j = turn.index; j < end; j++) {
++      const entry = withoutReasoning(records[j]);
++      const { item, context } = entry;
++      if (item.type === 'reasoning') continue;
++      if (item.type === 'function_call' || item.type === 'function_call_output') {
++        if (frameHasChat.get(item.call_id) === false) continue;
++        if (item.type === 'function_call') names.set(item.call_id, item.name);
++        else if (!eventIds.has(item.call_id) && !context.frame) {
++          const name = names.get(item.call_id);
++          history.push(name ? foldOutput(entry, name) : entry);
++          continue;
++        }
++      }
++      if (!isNonChatFrame(entry, eventIds)) history.push(chatOnlyFrame(entry));
++    }
++  }
++  return history;
 +}
 +
 +function cleanQuery(text: string): string {
@@ -815,10 +1654,37 @@ index 0000000..a297c4d
 +  return isFrameCarrier && !events.some(isChatEvent);
 +}
 +
-+// 从本次被裁剪区段中提取纯内存真实对话轮次（跳过观测/快照帧及其助手回执、系统头与工具载荷），用于消除离线索引前的裁剪真空期。
-+function extractPrunedTurns(records: readonly ContextRecord[], eventIds: ReadonlySet<string>): PrunedTurn[] {
++function extractToolReply(item: ContextRecord['item'], owner?: string): string {
++  if (item.type !== 'function_call') return '';
++  if (item.name !== 'qq_send' && item.name !== 'pet_say' && item.name !== 'console_send') return '';
++  if (typeof item.arguments !== 'string' || !item.arguments.trim()) return '';
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(item.arguments);
++  } catch {
++    return '';
++  }
++  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
++  const args = parsed as Record<string, unknown>;
++  if (item.name === 'qq_send') {
++    if (owner && args.to !== owner) return '';
++    if (typeof args.to !== 'string' || !args.to.startsWith('private:') || !args.to.slice('private:'.length).trim()) {
++      return '';
++    }
++    return typeof args.text === 'string' ? args.text.replace(/\r\n?/g, '\n').trim() : '';
++  }
++  if (item.name === 'pet_say') {
++    if (typeof args.script !== 'string') return '';
++    return args.script.replace(/\r\n?/g, '\n').trimStart().replace(PET_STAGE_CUE, '').trim();
++  }
++  return typeof args.text === 'string' ? args.text.replace(/\r\n?/g, '\n').trim() : '';
++}
++
++// 从本次被裁剪区段中提取纯内存真实对话轮次（含 qq_send 私聊 / pet_say / console_send 助手回复，跳过群聊、观测/快照帧、系统头与无关工具载荷），用于消除离线索引前的裁剪真空期。
++function extractPrunedTurns(records: readonly ContextRecord[], eventIds: ReadonlySet<string>, owner?: string): PrunedTurn[] {
 +  const turns: PrunedTurn[] = [];
 +  let inNonChatTurn = false;
++  let sawAssistantStep = false;
 +  for (const entry of records) {
 +    const { item, context } = entry;
 +    if (context.head || context.ephemeral) continue;
@@ -827,17 +1693,33 @@ index 0000000..a297c4d
 +      inNonChatTurn = false;
 +      const joined = userTexts.join('\n');
 +      const last = turns[turns.length - 1];
-+      if (!last || last.assistant) turns.push({ user: joined, assistant: '' });
-+      else last.user = last.user ? `${last.user}\n${joined}` : joined;
++      if (!last || last.assistant || sawAssistantStep) {
++        turns.push({ user: joined, assistant: '' });
++        sawAssistantStep = false;
++      } else {
++        last.user = last.user ? `${last.user}\n${joined}` : joined;
++      }
 +      continue;
 +    }
 +    if (isNonChatFrame(entry, eventIds)) {
 +      inNonChatTurn = true;
++      sawAssistantStep = true;
 +      continue;
 +    }
 +    if (item.type === 'message' && item.role === 'assistant') {
 +      if (inNonChatTurn) continue;
++      sawAssistantStep = true;
 +      const reply = itemText(item).trim();
++      if (!reply) continue;
++      const last = turns[turns.length - 1];
++      if (last) last.assistant = last.assistant ? `${last.assistant}\n${reply}` : reply;
++      else turns.push({ user: '', assistant: reply });
++      continue;
++    }
++    if (item.type === 'function_call' && item.name !== EVENT_FRAME) {
++      if (inNonChatTurn) continue;
++      sawAssistantStep = true;
++      const reply = extractToolReply(item, owner);
 +      if (!reply) continue;
 +      const last = turns[turns.length - 1];
 +      if (last) last.assistant = last.assistant ? `${last.assistant}\n${reply}` : reply;
@@ -901,21 +1783,31 @@ index 0000000..a297c4d
 +}
 +
 +export async function applyMemoryPalaceHook(
-+  outbound: ContextRecord[], { log, runId }: HookOptions = {},
++  outbound: ContextRecord[], { log, runId, store }: HookOptions = {},
 +): Promise<ContextRecord[]> {
-+  const configPath = process.env.MP_P2_HOOK_CONFIG
-+    || join(process.env.LOCALAPPDATA || '', 'Memory-Palace-Lite', 'phase2', 'config', 'hook-settings.json');
++  const configPath = hookConfigPath();
 +  try {
 +    const raw = await readFile(configPath, 'utf8');
 +    const settings = readSettings(JSON.parse(raw.replace(/^\uFEFF/, '')));
 +    if (!settings) return outbound;
++    const run = typeof runId === 'string' ? runId.trim() : '';
++    triggerStartupIncrementalIndex(settings, run, configPath, raw, log);
 +    const bounds = replacementBounds(outbound, settings.recent_window_turns, settings.prune_chunk_size);
 +    if (!bounds) return outbound;
 +
 +    const prunedRecords = bounds.end - bounds.start;
++    const retainedHistory = foldHistory(outbound, bounds);
++    const currentTurn = outbound.slice(bounds.insertAt);
 +    const pruneOnly = (): ContextRecord[] => {
-+      if (!settings.always_prune || prunedRecords <= 0) return outbound;
-+      const request = [...outbound.slice(0, bounds.start), ...outbound.slice(bounds.end)];
++      const prune = settings.always_prune && prunedRecords > 0;
++      // 关闭强制裁剪时，未命中仍保留较早的分块，但不能把已折叠的内容展开。
++      const history = !prune && prunedRecords > 0
++        ? [...foldHistory(outbound, bounds, bounds.start, bounds.end), ...retainedHistory]
++        : retainedHistory;
++      if (!prune && history.length === bounds.insertAt - bounds.start
++          && history.every((entry, i) => entry === outbound[bounds.start + i])) return outbound;
++      const request = [...outbound.slice(0, bounds.start), ...history, ...currentTurn];
++      if (!prune) return request;
 +      log?.emit?.('debug', 'Memory Palace context pruned', {
 +        event: 'memory_palace_hook',
 +        data: { dedupMode: null, injectedChars: 0, prunedRecords, pruneOnly: true },
@@ -923,17 +1815,34 @@ index 0000000..a297c4d
 +      return request;
 +    };
 +
-+    const retainedWindow = outbound.slice(bounds.end);
-+    const currentTurn = outbound.slice(bounds.insertAt);
++    const owner = settings.private_peer;
++    if (owner && !isPersonalTurn(currentTurn, owner, store, bounds.eventIds)) return pruneOnly();
++    const retainedWindow = [...retainedHistory, ...currentTurn];
 +    const query = newestQuery(currentTurn, bounds.eventIds);
 +    if (!query) return pruneOnly();
 +    const pointers = sourcePointers(retainedWindow);
-+    const run = typeof runId === 'string' ? runId.trim() : '';
 +    if (!pointers.current_window_cursors.length && !pointers.current_window_call_ids.length && !run) return pruneOnly();
 +
-+    const prunedTurns = prunedRecords > 0
-+      ? extractPrunedTurns(outbound.slice(bounds.start, bounds.end), bounds.eventIds)
-+      : [];
++    let prunedTurns: PrunedTurn[] = [];
++    if (prunedRecords > 0 && owner) {
++      // Do not resolve the whole session or send another speaker's turns to the bridge.
++      let remaining = MAX_PRUNED_TURNS;
++      let end = bounds.end;
++      for (let i = bounds.turns.length - 1; i >= 0 && remaining > 0; i--) {
++        const turn = bounds.turns[i];
++        if (turn.index >= end || turn.index < bounds.start) continue;
++        const records = outbound.slice(turn.index, end);
++        end = turn.index;
++        if (!turn.hasDialogue) continue;
++        remaining--;
++        if (isPersonalTurn(records, owner, store, bounds.eventIds)) {
++          prunedTurns.unshift(...extractPrunedTurns(records, bounds.eventIds, owner));
++        }
++      }
++      prunedTurns = prunedTurns.slice(-MAX_PRUNED_TURNS);
++    } else if (prunedRecords > 0) {
++      prunedTurns = extractPrunedTurns(outbound.slice(bounds.start, bounds.end), bounds.eventIds);
++    }
 +    const result = await runBridge(settings, {
 +      query, store_root: settings.store_root, corpus_messages_path: settings.corpus_messages_path,
 +      max_injection_chars: settings.max_injection_chars, relevance_threshold: settings.relevance_threshold,
@@ -949,7 +1858,7 @@ index 0000000..a297c4d
 +    // 后置注入：放在“系统前缀 + 保留近期对话”之后、最新一轮输入之前，保持前置历史 KV Cache 稳定。
 +    const request = [
 +      ...outbound.slice(0, bounds.start),
-+      ...outbound.slice(bounds.end, bounds.insertAt),
++      ...retainedHistory,
 +      message('user', text, { ephemeral: true }),
 +      ...currentTurn,
 +    ];

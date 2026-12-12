@@ -1,97 +1,38 @@
-# Coopanion Memory Palace (`v0.1.0-alpha`)
+# Coopanion Memory Palace
 
-> **面向 Coopanion 的缓存友好型（Cache-Friendly）本地记忆宫殿与上下文瘦身插件**  
-> 通过“请求前内存分块裁剪 + 本地 RAG 后置注入”，在不修改本地完整聊天记录的前提下，压低长对话 Token 消耗，同时把大模型 Prompt Cache 命中率锁死在 **98%–99%**。
+**v0.2.0-alpha.1 · Windows 单人预发布版**　[安装与恢复](docs/AI_ADAPTATION_GUIDE.md#single-user) · [更新记录](CHANGELOG.md) · [MIT](LICENSE)
 
-⚠️ **当前状态：`v0.1.0-alpha` 纪念初版**  
-核心链路已在真实长对话中跑通并完成单轮账单实盘验证，但仍处于早期迭代阶段：**目前尚未支持自动版本适配，仅适配 Coopanion `0.2.28`（兼容 `0.2.27`），软件更新后会覆盖补丁**，且尚未内置自动增量入库；后续会加上自动适配与一键重打补丁功能。欢迎试玩、提 Issue 或 PR。
+让 Coopanion 在新会话里找回旧话题，同时减少长对话中重复发送的历史。插件只读原始 `runs/`，索引和检索在本机运行，无需额外的模型 API、向量服务或常驻进程。**被选中的记忆会随本轮请求发给 Coopanion 已配置的模型**，请按自己的隐私需求决定是否启用。
 
----
-
-## 实盘省流效果（Coopanion `0.2.28` + `qwen3.8-flash`）
-
-很多传统 RAG 方案虽然压低了总 Token，但因为每轮滑动裁剪或中段注入记忆，破坏了大模型的 KV Cache 前缀，导致**“总 Token 少了，但缓存命中率暴跌，实际账单反而变贵”**。
-
-本项目采用 **Postfix Injection（后置注入）+ Chunked Pruning（分块台阶裁剪）** 解决了这一问题。同会话真实 25 轮运行日志（`usage.jsonl`）对比如下：
-
-| 方案阶段 | 单轮总输入 (`Prompt`) | Prompt Cache 命中率 | 等效全价计费 (`按缓存1折估算`) | 真实损耗对比 |
-| --- | --- | --- | --- | --- |
-| **原生全量（不裁剪）** | `~76,400` | `99.4%–99.7%` | `~7,940` | 基准线 |
-| **旧版滑窗 + 前置 RAG** | `~40,500` | `81.4%–84.5%` | `~10,260` | **反向贵 ~29%**（缓存打穿） |
-| **本项目（后置 + 分块裁剪）** | **`~43,500`** | **`98.8%–99.8%`** | **`~4,600`** | **真实账单减少 ~42%** |
-
-*注：原生会话在无裁剪情况下很容易膨胀至 10 万+ Token，长对话场景下本项目可将上下文稳态锁死在 4.3 万–5.5 万区间，真实损耗降幅可达 **55%–65%+**。*
-
----
-
-## 核心工作原理
-
-本项目不是简单的“外挂搜索工具”，而是由三层机制协同工作：
-
-1. **请求前内存拦截与分块裁剪（压低总量 + 锁死前缀）**
-   - 严禁修改硬盘上的 `session-main.jsonl`，仅在发往 LLM 前拦截内存上下文；
-   - 不采用“每聊 1 轮往前滑 1 轮”的滑窗，而是按 `recent_window_turns`（默认 `10`）+ `prune_chunk_size`（默认 `6`）台阶成批裁剪（满 16 轮一次性切掉最老 6 轮），确保相邻多轮上下文前缀字节级一致，同时严格保护 `function_call` / `function_call_output` 工具调用对不被截断。
-2. **精准对话提取与本地 RAG 召回（切完不失忆）**
-   - 自动过滤 `gaming.observation`、`snapshot` 等系统快照事件，仅针对真实用户消息触发本地检索；非对话帧保持 **0 次 Python 拉起**（<1ms 跳过）；
-   - 仅在高相关性命中时，按字符预算（默认 `1500` 字符）精准注入相关历史记忆。
-3. **后置注入（Postfix Injection，保住 99% 缓存）**
-   - 将检索到的记忆片段贴在**保留的近期对话之后、最新一条提问之前**；
-   - 即使每轮召回的记忆不同，前面数万字的“系统提示词 + 近期对话”依然 100% 命中 Prompt Cache。
-
----
-
-## 使用前必读（三条重要限制）
-
-### 1. 宿主版本限制（仅适配 Coopanion `0.2.28` / 兼容 `0.2.27`）
-- 当前 `v0.1.0-alpha` **尚未支持自动版本适配**，补丁仅适配 **Coopanion `0.2.28`（兼容 `0.2.27`）**；
-- **Coopanion 软件更新后会覆盖已打入的补丁**，且非适配版本切勿强行覆盖 `loop.ts`（需先检查 `git apply --check` 或核对 `loop.ts` 变更后手工移植）；
-- 后续版本会加上**自动适配与一键重打补丁**功能。
-
-### 2. QQ 桥接协议差异（原作者为 SnowCat）
-- 本项目在原作者本地基于 **SnowCat** QQ 桥接环境开发与验证；
-- **如果你使用的不是 SnowCat**（例如其他 OneBot / NapCat / 微信桥接），请勿直接硬套事件过滤规则。请先查看你本机的 `session-main.jsonl` 与最新 `transcript.jsonl`，核实真实对话事件类型（`event.type`）与系统快照标签，再相应调整 `memory_palace_hook.ts` 中的 `CHAT_EVENT_TYPES` 与 `phase2/adapter/normalizer.py`。
-- 仓库内附带了 [`docs/AI_ADAPTATION_GUIDE.md`](docs/AI_ADAPTATION_GUIDE.md)，可直接喂给你的 AI 编程助手自动完成本机适配。
-
-### 3. 私聊与群聊必须严格区分
-- 当前 `v0.1.0-alpha` **仅针对单人私聊（Private Chat）设计并验证**，未内置多会话/群聊分区隔离；
-- **如果你同时开启了群聊，切勿直接裸跑**：请在入库与 Hook 触发层二选一改造——要么**跳过群聊仅对私聊生效**，要么在索引元数据中增加 `chat_type` 与 `group_id / peer_id` 强隔离，**严禁将私聊记忆召回并注入到群聊中**。
-
----
+本项目是非官方补丁。当前验证目标为 Coopanion 0.2.28、本机桌宠和一个本人 QQ 私聊对象（SnowCat）。不同桥接的事件字段可能不同。多人共用、群聊和实时微信桥接尚未支持，请勿在这些环境启用个人索引。
 
 ## 快速开始
 
-> **声明**：本项目为非官方社区外挂补丁，不附带 Coopanion 任何原生源码。操作前请务必备份你的 `loop.ts`。
+准备 Python 3.11 或更高版本和本仓库的完整源码。请把解压后的目录放在固定位置，所有命令在仓库根目录的 PowerShell 中运行。
 
-1. **检查版本并备份原文件**
-   - 确认 Coopanion 版本（已验证 `0.2.27` / `0.2.28`），手动备份 `resources/app/build/cortico/src/core/loop.ts`。
-2. **校验并应用补丁**
-   ```bash
-   git apply --check patches/coopanion-context-hook.patch
-   git apply patches/coopanion-context-hook.patch
-   ```
-3. **配置参数**
-   - 复制 `config/hook-settings.example.json` 为本机 `hook-settings.json`（默认读取路径 `%LOCALAPPDATA%\Memory-Palace-Lite\phase2\config\hook-settings.json`，也可通过环境变量 `MP_P2_HOOK_CONFIG` 指定），填入你的 Python 绝对路径、仓库路径、索引路径与语料路径。
-4. **构建本地历史索引**
-   - 运行 `scripts/phase2/build_corpus.py` 与 `scripts/phase2/build_index.py`，将你的历史聊天记录只读入库并生成本地索引。
-   - 可使用 `scripts/phase2/RAG-ON.cmd` / `scripts/phase2/RAG-OFF.cmd`（或 `scripts/phase2/toggle_rag.py`）热切换开关。
-5. **重启并验收**
-   - 手动重启 Coopanion，聊满一个分块周期后，使用 `scripts/check_cache_usage.ps1` 检查 `HitRate`、`Pruned` 与 `Eq_10pct`。
+1. 完全退出桌宠，执行 `python -B scripts/phase2/coopanion.py --check`。默认查找当前用户目录下的 Coopanion，自定义路径追加 `--app "<安装目录>"`。
+2. 按[单人版安装步骤](docs/AI_ADAPTATION_GUIDE.md#single-user)把[配置模板](config/hook-settings.example.json)复制到仓库外。只在本机填写路径和 `private_peer`。初次保持 `enabled` 关闭，使用新的独立目录建库并验证。
+3. 执行 `python -B scripts/phase2/coopanion.py --apply`，确认备份和安装结果。按手册开启配置，再从 [Start-Coopanion.cmd](Start-Coopanion.cmd) 启动。自定义路径用 `.\Start-Coopanion.cmd --app "<安装目录>"`。
 
----
+已有旧版索引时，保留原配置和目录，另建新库。旧版散文件不能直接用于本版在线检索。停用、升级、重建和回退见[运维步骤](docs/AI_ADAPTATION_GUIDE.md#recovery)。
 
-## Roadmap
+## 两种自动更新
 
-- [x] 本地轻量中文检索 + 字符预算控制
-- [x] 非对话/快照事件过滤，防 `gaming.observation` 截胡
-- [x] 后置注入（Postfix Injection）+ 分块裁剪（Chunked Pruning）保 Prompt Cache
-- [x] `always_prune` 常态裁剪解耦开关
-- [ ] **定时/一键增量入库**（解决开启 `always_prune` 后当天超窗新对话的记忆盲区）
-- [ ] **Coopanion 自动版本适配与更新后一键重打补丁功能**（解决软件更新覆盖补丁及跨版本行号漂移问题）
-- [ ] **私聊 / 群聊原生分区隔离**
-- [ ] 可选轻量本地 Embedding 混合检索
+| 功能 | 触发时机 | 范围 |
+| --- | --- | --- |
+| 更新记忆 | 开启 `startup_incremental_index` 后，新会话首次有效 Hook 调用 | 比较来源文件元信息。有变化时后台全量重算，验证后切换快照。跳过正在聊天的会话，等下一次新会话再补入。 |
+| 宿主更新后恢复补丁 | 从本仓库的启动入口启动 | 已接入时直接启动。遇到兼容的新宿主，先备份再恢复补丁。无法识别的改动会停止安装并提示。 |
 
----
+从原版图标、开机自启或升级器直接重启，都会跳过补丁检查。升级后请完全退出，再用独立入口启动。此入口不下载新版插件，也无法保证未来所有宿主版本兼容。
 
-## License
+## 每轮请求如何处理
 
-[MIT License](LICENSE)
+- **裁剪**　默认保留最近 10 轮，以 6 轮为一个台阶裁掉更早的历史，遇到跨界工具调用会保护配对。折叠已完成轮次的大工具回执，减少旧推理和观测帧。磁盘聊天记录保持原样。
+- **召回**　从同一代只读 SQLite 查询正文和来源。追问刚裁掉的话题时，还可从有限的 `pruned_turns` 窗口补回相关内容。纯观测帧不触发检索。无回溯线索的中文短闲聊采用更保守的门槛。
+- **注入**　把命中片段放在保留历史之后、当前轮之前，默认注入上限为 1500 字符。固定裁剪台阶有助于复用提示词前缀。命中率、延迟和费用取决于语料、模型与计费方式，旧版样本不能预测本版账单。
+
+## 使用边界
+
+- 保留当前和上一代快照，更老的已识别版本移到待删除区，仍占磁盘。请定期查看。建议语料、索引和待删除区在同一盘。
+- 检索依赖可匹配的词和实体，意译、极短追问可能漏召回。当前会话不会实时写入长期索引。
+- 单人配置按 QQ 来源和回复目标过滤，Hook 在请求时按事件游标核对身份。不要在公开仓库、Issue 或日志截图中附上真实配置、聊天、记忆导出和索引。

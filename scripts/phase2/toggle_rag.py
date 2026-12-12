@@ -84,6 +84,7 @@ def main(argv=None) -> int:
             _write(config, settings)
         else:
             settings["enabled"] = settings["enabled"] is True
+        settings.pop("private_peer", None)  # Never print the configured chat identifier.
         print(json.dumps(settings, allow_nan=False))
         return 0
     except (OSError, ValueError) as exc:

@@ -28,6 +28,15 @@ from .tokenizer import (
 
 
 @dataclass(frozen=True)
+class CorpusStats:
+    """Full-corpus statistics when an inverted index supplies the candidates."""
+    size: int
+    avg_length: float
+    df: dict[str, int]
+    focus_df: dict[str, int]
+
+
+@dataclass(frozen=True)
 class RetrievalConfig:
     """检索与防误召回闸门参数。"""
 
@@ -106,6 +115,7 @@ class MemoryRetriever:
         memories: Sequence[MemoryItem],
         *,
         top_k: int = 3,
+        stats: CorpusStats | None = None,
     ) -> RetrievalResult:
         query_str = query.strip()
         if not query_str or not memories or top_k <= 0:
@@ -130,10 +140,10 @@ class MemoryRetriever:
                 gate_reason="no_query_terms",
             )
 
-        corpus_size = len(memories)
+        corpus_size = stats.size if stats else len(memories)
         doc_records: list[tuple[MemoryItem, str, list[str], set[str], set[str], set[str]]] = []
-        df: dict[str, int] = {}
-        focus_df: dict[str, int] = {}
+        df = stats.df if stats else {}
+        focus_df = stats.focus_df if stats else {}
 
         for item in memories:
             title_text = f"{item.title} {' '.join(item.tags)}"
@@ -142,15 +152,16 @@ class MemoryRetriever:
             body_tokens = tokenize_document(item.content)
             all_tokens = title_tokens + body_tokens
             unique_tokens = set(all_tokens)
-            for tok in unique_tokens:
-                df[tok] = df.get(tok, 0) + 1
             doc_focus = set(extract_salient_chars(full_norm))
             doc_focus.update(tok for tok in analysis.qty_focus_tokens if tok in full_norm)
-            for tok in doc_focus:
-                focus_df[tok] = focus_df.get(tok, 0) + 1
+            if stats is None:
+                for tok in unique_tokens:
+                    df[tok] = df.get(tok, 0) + 1
+                for tok in doc_focus:
+                    focus_df[tok] = focus_df.get(tok, 0) + 1
             doc_records.append((item, full_norm, all_tokens, set(title_tokens), unique_tokens, doc_focus))
 
-        avg_dl = sum(len(rec[2]) for rec in doc_records) / max(1, corpus_size)
+        avg_dl = stats.avg_length if stats else sum(len(rec[2]) for rec in doc_records) / corpus_size
 
         def calc_idf(freq: int) -> float:
             return math.log(1.0 + (corpus_size - freq + 0.5) / (freq + 0.5))

@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from time import perf_counter
 import unicodedata
@@ -13,7 +14,9 @@ if __name__ == "__main__" and not __package__:
     REPO_ROOT = Path(__file__).resolve().parents[2]
     sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "src")]
 
-from phase2.runtime.context_filter import INDEX_META_NAME, build_pointer_index, filter_hits, pointer_set
+from phase2.runtime.context_filter import INDEX_META_NAME, filter_hits, pointer_set
+from phase2.runtime.snapshot import VERSIONS, current_snapshot
+from phase2.runtime.query_index import candidates
 
 # 实时对话历史检索三路径通用闸门（零测试词硬编码）：
 # - 路径 A（明确记忆检索）：仅保留显式历史回溯词与严格形态的技术/版本标识符两类硬锚点，沿用配置阈值。
@@ -170,13 +173,14 @@ def _select_short_entity_hits(
     candidates,
     analysis,
     memories,
+    stats,
     *,
     top_k: int,
     normalize_text,
     tokenize_document,
 ):
     """路径 B：基于语料 IDF 区分度、标题/正文完整词块命中与聚焦度，有条件放行短实体查询。"""
-    corpus_size = len(memories)
+    corpus_size = stats.size
     if not candidates or corpus_size < 1:
         return ()
 
@@ -184,23 +188,8 @@ def _select_short_entity_hits(
     total_query_terms = max(len(analysis.all_terms), 1)
     memory_by_id = {item.memory_id: item for item in memories}
 
-    # 仅针对候选命中词元计算语料 DF，控制增量开销。
-    target_terms: set[str] = set()
-    for hit in candidates[:top_k]:
-        for term in hit.matched_terms:
-            if not term.startswith(_SYNTHETIC_TERM_PREFIXES):
-                target_terms.add(term)
-    if not target_terms:
-        return ()
-
-    df: dict[str, int] = {}
+    df = stats.df
     max_idf = math.log(1.0 + (corpus_size - 0.5) / 1.5)
-    if corpus_size >= _SMALL_CORPUS_LIMIT:
-        for item in memories:
-            doc_tokens = set(tokenize_document(f"{item.title} {' '.join(item.tags)} {item.content}"))
-            for term in target_terms:
-                if term in doc_tokens:
-                    df[term] = df.get(term, 0) + 1
 
     accepted = []
     for idx, hit in enumerate(candidates[:top_k]):
@@ -400,7 +389,7 @@ def _salvage_pruned_turns(
     query: str,
     analysis,
     pruned_turns: tuple[tuple[str, str], ...],
-    memories,
+    stats,
     *,
     normalize_text,
     tokenize_document,
@@ -455,20 +444,13 @@ def _salvage_pruned_turns(
         if _has_technical_identifier(tok)
     ] if has_tech_ident else []
 
-    corpus_size = len(memories)
+    corpus_size = stats.size
     max_idf = math.log(1.0 + (max(corpus_size, 1) - 0.5) / 1.5)
-    df_cache: dict[str, int] = {}
 
     def formal_idf_ratio(term: str) -> float:
         if corpus_size < _SMALL_CORPUS_LIMIT:
             return 1.0
-        if term not in df_cache:
-            count = 0
-            for item in memories:
-                if term in tokenize_document(f"{item.title} {' '.join(item.tags)} {item.content}"):
-                    count += 1
-            df_cache[term] = count
-        count = df_cache[term]
+        count = stats.df.get(term, 0)
         if count == 0:
             # 正式库未收录的本轮新实体/新词元处于裁剪真空期，区分度视为最高。
             return 1.0
@@ -624,9 +606,18 @@ def search(request: dict) -> dict:
     run_id = run_id.strip() if run_id else None
     pruned_turns = _pruned_turns(request)
 
-    meta_path = store_root / INDEX_META_NAME
-    if not (store_root / "memories").is_dir() or not meta_path.is_file():
-        return _response(start, ok=False, reason="missing_store")
+    try:
+        snapshot = current_snapshot(store_root, corpus_path.parent if corpus_path else None)
+        if corpus_path and corpus_path.name.lower() != "messages.jsonl":
+            raise ValueError("unexpected corpus name")
+    except (OSError, ValueError):
+        return _response(start, ok=False, reason="store_provenance_mismatch")
+    if snapshot is None:
+        if not (store_root / INDEX_META_NAME).exists() and not (store_root / VERSIONS).exists():
+            return _response(start, ok=False, reason="missing_store")
+        return _response(start, ok=False, reason="offline_rebuild_required")
+    if snapshot.state["schema"] != 2 or not snapshot.database.is_file():
+        return _response(start, ok=False, reason="offline_rebuild_required")
     if not (uids or cursors or call_ids or run_id):
         return _response(start, reason="missing_source_pointers", dedup_mode="refused_no_pointers")
 
@@ -638,18 +629,14 @@ def search(request: dict) -> dict:
         normalize_text,
         tokenize_document,
     )
-    from memory_palace_p1.store.core_store import CoreMemoryStore
 
-    index = build_pointer_index(meta_path, corpus_path)
-    memories = CoreMemoryStore(store_root).list_all()
-    if (index.memories.keys() != {item.memory_id for item in memories}
-            or any(not item.source_slices or not set(item.source_slices) <= index.memories[item.memory_id].msg_uids
-                   for item in memories)):
-        return _response(start, ok=False, reason="store_provenance_mismatch")
-
-    # 路径 1：正式记忆库检索（完整保留 9ae7b55 已验证的 T3 三路径闸门）。
     analysis = analyze_query(query)
-    retrieval = MemoryRetriever(config=RetrievalConfig()).retrieve(query, memories, top_k=len(memories))
+    config = RetrievalConfig()
+    try:
+        memories, index, stats = candidates(snapshot.database, analysis, config)
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return _response(start, ok=False, reason="offline_rebuild_required")
+    retrieval = MemoryRetriever(config).retrieve(query, memories, top_k=len(memories), stats=stats)
     dedup = filter_hits(retrieval.hits, index, current_window_msg_uids=uids,
                         current_window_cursors=cursors, current_window_call_ids=call_ids,
                         current_run_id=run_id)
@@ -667,13 +654,19 @@ def search(request: dict) -> dict:
             formal_reject_reason = "below_relevance_threshold"
         elif _has_retrieval_anchor(query, normalize_text):
             formal_hits = scored_hits[:top_k]
-        elif _is_conversational_utterance(query, normalize_text):
+        elif _is_conversational_utterance(query, normalize_text) or re.fullmatch(
+            r"[\u3400-\u4dbf\u4e00-\u9fff]{1,4}",
+            re.sub(r"[\s，,、。.!！?？~～…]+", "", normalize_text(query)),
+        ):
+            # A bare short Han phrase alone is not evidence of recall intent.
+            # Explicit recall was handled above. In-memory follow-ups remain eligible.
             formal_reject_reason = "insufficient_retrieval_intent"
         else:
             formal_hits = _select_short_entity_hits(
                 scored_hits,
                 analysis,
                 memories,
+                stats,
                 top_k=top_k,
                 normalize_text=normalize_text,
                 tokenize_document=tokenize_document,
@@ -686,7 +679,7 @@ def search(request: dict) -> dict:
         query,
         analysis,
         pruned_turns,
-        memories,
+        stats,
         normalize_text=normalize_text,
         tokenize_document=tokenize_document,
         low_signal_terms=LOW_SIGNAL_TERMS,

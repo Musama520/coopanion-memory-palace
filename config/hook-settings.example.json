@@ -1,5 +1,6 @@
 {
   "enabled": false,
+  "private_peer": "private:YOUR_ID",
   "max_injection_chars": 1500,
   "recent_window_turns": 10,
   "prune_chunk_size": 6,
@@ -10,5 +11,10 @@
   "python_exe": "<YOUR_PYTHON_EXE>",
   "repo_root": "<YOUR_REPO_ROOT>",
   "store_root": "<YOUR_INDEX_STORE_ROOT>",
-  "corpus_messages_path": "<YOUR_CORPUS_MESSAGES_JSONL_PATH>"
+  "corpus_root": "<YOUR_CORPUS_ROOT>",
+  "startup_incremental_index": false,
+  "startup_timeout_ms": 90000,
+  "runs_root": "<YOUR_RUNS_ROOT>",
+  "incremental_date_from": null,
+  "incremental_date_to": null
 }

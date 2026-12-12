@@ -16,7 +16,7 @@ class SourceRef(TypedDict):
 class StandardMessage:
     msg_uid: str
     run_id: str
-    channel: Literal["qq", "desktop_typed", "console"]
+    channel: Literal["qq", "wechat", "desktop_typed", "console"]
     speaker_role: Literal["user", "assistant"]
     direction: Literal["inbound", "outbound"]
     timestamp_utc: str
