@@ -1,6 +1,6 @@
 # Coopanion Memory Palace 安装与适配手册
 
-适用于 `v0.2.0-alpha.1`。在 Windows、Coopanion 0.2.28、单人桌宠和一个本人 QQ 私聊对象上使用。非官方补丁，依赖宿主保留可读写的 Cortico TypeScript 源文件。插件检索本身不访问外部服务。注入的内容随后会进入宿主的模型请求。
+适用于 `v0.2.0-alpha.2`。在 Windows、Coopanion 0.2.28、单人桌宠和一个本人 QQ 私聊对象上使用。非官方补丁，依赖宿主保留可读写的 Cortico TypeScript 源文件。插件检索本身不访问外部服务。注入的内容随后会进入宿主的模型请求。
 
 <a id="single-user"></a>
 
@@ -60,7 +60,11 @@ if ($LASTEXITCODE -ne 0) { throw '宿主未接入，保持关闭' }
 & $cfg.python_exe -B scripts/phase2/toggle_rag.py --config $profilePath --on
 ```
 
-安装器只处理 `src/core/loop.ts` 和 `src/core/memory_palace_hook.ts`。修改已有文件前备份并打印位置，可用 `--backup-dir "<外部备份目录>"` 指定。确认 `installed` 或 `current` 后双击 [Start-Coopanion.cmd](../Start-Coopanion.cmd)。自定义安装目录用 `.\Start-Coopanion.cmd --app "<安装目录>"`。
+安装器处理宿主的 `src/core/loop.ts` 和 `src/core/memory_palace_hook.ts`，并检查当前用户桌面、开始菜单的“程序”和其 Coopanion 子目录中的 `Coopanion.lnk`。只接入直接指向选定宿主、没有自定义参数的现有快捷方式，保留名称、图标和起始位置。需要 Windows PowerShell 和系统自带的 WScript.Shell。不会创建额外快捷方式或修改自启动项。
+
+- 出现 `installed` 或 `current` 表示宿主已接入。每个显示 `shortcut connected` 或 `shortcut current` 的图标都可照常使用。
+- 出现 `skipped` 或 `none found` 时，用 [Start-Coopanion.cmd](../Start-Coopanion.cmd) 启动。自定义安装目录用 `.\Start-Coopanion.cmd --app "<安装目录>"`。
+- 每项变更前分别备份原文件并打印位置。可用 `--backup-dir "<外部备份目录>"` 指定位置。请保留备份和仓库目录。
 
 首次有效请求触发后台同步，运行中的会话延至下个新会话。日志事件 `memory_palace_startup_result` 提供结果码、尝试次数和耗时。`spawned` 仅表示进程已拉起。锁忙会延迟重试，持续锁忙等待后续请求。默认超时 90 秒。失败时检查路径、日期和权限，必要时退出后手工运行第 3 步。
 
@@ -69,8 +73,12 @@ if ($LASTEXITCODE -ne 0) { throw '宿主未接入，保持关闭' }
 ## 停用、升级与恢复
 
 - **临时停用**　在同一个 PowerShell 窗口执行 `& $cfg.python_exe -B scripts/phase2/toggle_rag.py --config $profilePath --off`。恢复用 `--on`，查询用 `--status`。更改在下一次请求生效。配置路径变量见第 3 步。状态输出可能包含本地路径，请勿公开粘贴。
-- **升级宿主**　完全退出后从独立入口重启。它会重新检查补丁，能识别才恢复。原版图标、升级器和开机自启会绕开此步骤。若接口不匹配，保留新宿主原文件，等待适配。
-- **升级插件或更换账号**　保留原目录和配置。使用新的语料、索引目录，在关闭状态下重新核对 `private_peer`、`repo_root` 与来源，重做第 3、4 步。不要只改账号继续读旧库。旧散文件格式需离线重建。
+- **升级宿主**　完全退出后使用已接入的图标启动。遇到不兼容的宿主时会提示并停止。若升级程序连快捷方式也重新创建了，请再次运行第 4 步的 `--apply`。直接运行 EXE、开机自启、任务栏固定项和升级器自行重启可能绕过检查。
+- **只恢复原图标**　移动仓库或更换 Python 前，在原仓库使用原 Python 执行 `python -B scripts/phase2/coopanion.py --restore-shortcuts`。即使新宿主不再兼容也可使用。它不改宿主代码。
+- **卸载接入**　完全退出后执行 `python -B scripts/phase2/coopanion.py --uninstall`。先恢复匹配的快捷方式，再撤回能精确识别的 `loop.ts` 改动。保留未再引用的 Hook 文件、配置、索引、聊天和备份。之后使用原图标，运行独立启动入口会再次接入。
+- **自定义路径**　还原和卸载时请沿用安装时的 `--app`、`--backup-dir` 等参数。显式指定 `--shortcut-dir "<目录>"` 时只处理指定目录，可重复传入。遇到跳过提示或备份缺失，请核对目标、参数和备份位置。
+- **从 v0.2.0-alpha.1 原地升级**　完全退出桌宠，更新仓库代码，在原目录用原 Python 运行 `python -B scripts/phase2/coopanion.py --apply`。保留已有快照和配置，无需重建。若换了仓库目录，请同步修改本地配置中的 `repo_root`。
+- **从旧散文件格式升级或更换账号**　保留原目录和配置。使用新的语料、索引目录，在关闭状态下重新核对 `private_peer`、`repo_root` 与来源，重做第 3、4 步。不要只改账号继续读旧库。旧散文件格式需离线重建。
 - **重建**　已确认要缩小日期范围、清理大量旧会话或重建损坏的基线时，在第 3 步建库命令的 `@options` 后加 `--force-rebuild`，随后重新校验。遇到不属于本项目的文件，换新目录，不要清空旧资料。
 - **回退和空间**　停用并退出后，可恢复原配置与同一宿主版本的匹配备份，或通过宿主原版安装程序恢复。不要把旧版 `loop.ts` 覆盖到升级后的宿主。切换快照只替换 `CURRENT`，版本目录通常保留当前和上一代。更早版本移至待删除区，需人工确认后释放空间。可用 `MP_P2_ARCHIVE_ROOT` 指定同盘待删除目录。
 

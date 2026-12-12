@@ -1,6 +1,6 @@
 # Coopanion Memory Palace
 
-**v0.2.0-alpha.1 · Windows 单人预发布版**　[安装与恢复](docs/AI_ADAPTATION_GUIDE.md#single-user) · [更新记录](CHANGELOG.md) · [MIT](LICENSE)
+**v0.2.0-alpha.2 · Windows 单人预发布版**　[安装与恢复](docs/AI_ADAPTATION_GUIDE.md#single-user) · [更新记录](CHANGELOG.md) · [MIT](LICENSE)
 
 让 Coopanion 在新会话里找回旧话题，同时减少长对话中重复发送的历史。插件只读原始 `runs/`，索引和检索在本机运行，无需额外的模型 API、向量服务或常驻进程。**被选中的记忆会随本轮请求发给 Coopanion 已配置的模型**，请按自己的隐私需求决定是否启用。
 
@@ -12,18 +12,18 @@
 
 1. 完全退出桌宠，执行 `python -B scripts/phase2/coopanion.py --check`。默认查找当前用户目录下的 Coopanion，自定义路径追加 `--app "<安装目录>"`。
 2. 按[单人版安装步骤](docs/AI_ADAPTATION_GUIDE.md#single-user)把[配置模板](config/hook-settings.example.json)复制到仓库外。只在本机填写路径和 `private_peer`。初次保持 `enabled` 关闭，使用新的独立目录建库并验证。
-3. 执行 `python -B scripts/phase2/coopanion.py --apply`，确认备份和安装结果。按手册开启配置，再从 [Start-Coopanion.cmd](Start-Coopanion.cmd) 启动。自定义路径用 `.\Start-Coopanion.cmd --app "<安装目录>"`。
+3. 执行 `python -B scripts/phase2/coopanion.py --apply`，确认备份和安装结果。当输出 `shortcut connected` 或 `shortcut current` 时，按手册开启配置，以后直接点已接入的桌面或开始菜单 **Coopanion** 图标。没有匹配的快捷方式时可用 [Start-Coopanion.cmd](Start-Coopanion.cmd) 启动。
 
-已有旧版索引时，保留原配置和目录，另建新库。旧版散文件不能直接用于本版在线检索。停用、升级、重建和回退见[运维步骤](docs/AI_ADAPTATION_GUIDE.md#recovery)。
+**从 v0.2.0-alpha.1 升级**　完全退出桌宠，将仓库更新至本版，在原目录用原 Python 重新执行 `--apply` 即可。已有快照和配置可继续使用，无需重建。更早的散文件索引需保留原配置和目录，另建新库。停用、升级、重建和回退见[运维步骤](docs/AI_ADAPTATION_GUIDE.md#recovery)。
 
 ## 两种自动更新
 
 | 功能 | 触发时机 | 范围 |
 | --- | --- | --- |
 | 更新记忆 | 开启 `startup_incremental_index` 后，新会话首次有效 Hook 调用 | 比较来源文件元信息。有变化时后台全量重算，验证后切换快照。跳过正在聊天的会话，等下一次新会话再补入。 |
-| 宿主更新后恢复补丁 | 从本仓库的启动入口启动 | 已接入时直接启动。遇到兼容的新宿主，先备份再恢复补丁。无法识别的改动会停止安装并提示。 |
+| 宿主更新后恢复补丁 | 点击已接入的 Coopanion 图标，或运行独立启动入口 | 已接入时直接启动。遇到兼容的新宿主，先备份再恢复补丁。无法识别的改动会停止安装并提示。 |
 
-从原版图标、开机自启或升级器直接重启，都会跳过补丁检查。升级后请完全退出，再用独立入口启动。此入口不下载新版插件，也无法保证未来所有宿主版本兼容。
+直接运行 EXE、任务栏固定项、开机自启或升级器重启可能绕过检查。若升级器重建了快捷方式，退出桌宠后再运行一次 `--apply`。插件不会常驻监控，也不会自行下载新版代码。移动仓库或更换 Python 前请先按[恢复说明](docs/AI_ADAPTATION_GUIDE.md#recovery)还原快捷方式。
 
 ## 每轮请求如何处理
 
