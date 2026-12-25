@@ -41,6 +41,36 @@ class Launcher(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
         return result.stdout
 
+    def check(self, expected=0):
+        result = subprocess.run([sys.executable, "-B", CLI, "--app", self.app,
+                                 "--backup-dir", self.backup, "--check"],
+                                capture_output=True, text=True, encoding="utf8", timeout=20)
+        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+        return result.stdout
+
+    def uninstall(self, expected=0):
+        result = subprocess.run([sys.executable, "-B", CLI, "--app", self.app,
+                                 "--backup-dir", self.backup, "--uninstall"],
+                                capture_output=True, text=True, encoding="utf8", timeout=20)
+        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+        return result.stdout
+
+    def write_core_modules(self, *, include_loop=True, include_hook=False, raw=None):
+        cm = self.app / "resources/app/build/core-modules.json"
+        if raw is not None:
+            cm.write_bytes(raw)
+            return cm
+        sources = {"build/cortico/src/core/other.ts": "export const other = 1;\n"}
+        if include_loop:
+            sources["build/cortico/src/core/loop.ts"] = "export class MainLoop {}\n"
+        if include_hook:
+            sources["build/cortico/src/core/memory_palace_hook.ts"] = "export function applyMemoryPalaceHook() {}\n"
+        payload = {"packages": {"fixture-pkg": {"version": "1.0.0"}}, "sources": sources}
+        # Deliberately keep non-canonical formatting to prove byte-for-byte backup restoration.
+        data = json.dumps(payload, indent=2).encode("utf8")
+        cm.write_bytes(data)
+        return cm
+
     def test_updated_host_is_patched_once(self):
         self.assertIn("installed", self.apply())
         self.assertIn("triggerStartupIncrementalIndex", self.hook.read_text(encoding="utf8"))
@@ -83,6 +113,171 @@ class Launcher(unittest.TestCase):
         self.assertIn("incompatible", self.apply(2))
         self.assertEqual(self.hook.read_text(), "// local edit")
         self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+
+    def test_core_modules_shadowed_check_warns_even_when_disk_patched(self):
+        from scripts.phase2.coopanion import inspect_host
+        self.apply()
+        self.write_core_modules(include_loop=True)
+        out = self.check()
+        self.assertIn("compatible", out)
+        self.assertNotIn("current", out)
+        self.assertIn("warning:", out)
+        self.assertIn("build/core-modules.json", out)
+        info = inspect_host(self.app)
+        self.assertEqual(info["loop_patched"], True)
+        self.assertEqual(info["hook_present"], True)
+        self.assertEqual(info["core_modules_present"], True)
+        self.assertEqual(info["core_modules_shadows_loop"], True)
+        self.assertEqual(info["effective"], False)
+
+    def test_core_modules_apply_backs_up_evicts_loop_and_is_idempotent(self):
+        from scripts.phase2.coopanion import inspect_host
+        cm = self.write_core_modules(include_loop=True)
+        original_cm = cm.read_bytes()
+        self.assertIn("installed", self.apply())
+        cm_backups = list(self.backup.glob("core-modules.json.coopanion-0.2.29-*.bak"))
+        self.assertEqual(len(cm_backups), 1)
+        self.assertEqual(cm_backups[0].read_bytes(), original_cm)
+
+        updated = json.loads(cm.read_text(encoding="utf8"))
+        self.assertNotIn("build/cortico/src/core/loop.ts", updated["sources"])
+        self.assertNotIn("build/cortico/src/core/memory_palace_hook.ts", updated["sources"])
+        self.assertEqual(updated["sources"]["build/cortico/src/core/other.ts"], "export const other = 1;\n")
+        self.assertEqual(updated["packages"], {"fixture-pkg": {"version": "1.0.0"}})
+
+        stamps = [p.stat().st_mtime_ns for p in (self.loop, self.hook, cm)]
+        check_out = self.check()
+        self.assertIn("current", check_out)
+        self.assertNotIn("warning:", check_out)
+        self.assertIn("current", self.apply())
+        self.assertEqual(stamps, [p.stat().st_mtime_ns for p in (self.loop, self.hook, cm)])
+        info = inspect_host(self.app)
+        self.assertEqual(info["effective"], True)
+        self.assertEqual(info["core_modules_present"], True)
+        self.assertEqual(info["core_modules_shadows_loop"], False)
+
+    def test_core_modules_uninstall_restores_exact_bytes_and_is_idempotent(self):
+        cm = self.write_core_modules(include_loop=True)
+        original_cm = cm.read_bytes()
+        self.assertIn("installed", self.apply())
+        self.assertNotEqual(cm.read_bytes(), original_cm)
+
+        self.assertIn("uninstalled", self.uninstall())
+        self.assertEqual(cm.read_bytes(), original_cm)
+        self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+
+        self.assertIn("uninstalled", self.uninstall())
+        self.assertEqual(cm.read_bytes(), original_cm)
+        self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+
+    def test_core_modules_uninstall_without_backup_restores_loop_and_warns(self):
+        cm = self.write_core_modules(include_loop=True)
+        self.assertIn("installed", self.apply())
+        for bak in self.backup.glob("core-modules.json.*.bak"):
+            bak.unlink()
+        out = self.uninstall()
+        self.assertIn("uninstalled", out)
+        self.assertIn("warning:", out)
+        self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+        self.assertNotIn("build/cortico/src/core/loop.ts", json.loads(cm.read_text(encoding="utf8"))["sources"])
+
+    def test_upgrade_from_v020_alpha2_and_uninstall_reverts_cleanly(self):
+        import hashlib
+        from scripts.phase2.coopanion import OLD_HOOKS
+
+        # Always verify upgrading and uninstalling the v0.2.0-alpha.2 loop.ts call-site shape
+        # (without requestHandoff), independent of current Git HEAD.
+        self.assertIn("installed", self.apply())
+        current_loop = self.loop.read_text(encoding="utf8")
+        v020_loop = current_loop.replace(
+            "        requestHandoff: () => this.requestContextHandoff(),\n", "", 1
+        )
+        self.assertNotEqual(v020_loop, current_loop)
+        self.loop.write_text(v020_loop, encoding="utf8")
+
+        self.assertIn("installed", self.apply())
+        upgraded_loop = self.loop.read_text(encoding="utf8")
+        self.assertIn("requestHandoff: () => this.requestContextHandoff()", upgraded_loop)
+        self.assertIn("maybeGuardSessionAccumulation", self.hook.read_text(encoding="utf8"))
+        self.assertIn("current", self.check())
+        self.assertIn("uninstalled", self.uninstall())
+        self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+
+        # Uninstalling directly from the older v0.2.0-alpha.2 loop shape also reverts cleanly.
+        self.loop.write_text(v020_loop, encoding="utf8")
+        self.assertIn("uninstalled", self.uninstall())
+        self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+
+        # Conditional sub-check against immutable commit beb146e for real OLD_HOOKS blob upgrade.
+        proc = subprocess.run(
+            ["git", "-C", str(REPO), "show", "beb146e:patches/coopanion-context-hook.patch"],
+            capture_output=True, text=True, encoding="utf8", timeout=20,
+        )
+        if proc.returncode == 0:
+            sec = next(s for s in proc.stdout.replace("\r\n", "\n").split("diff --git ")
+                       if s.startswith("a/src/core/memory_palace_hook.ts "))
+            lines = sec.splitlines()
+            header = next(i for i, line in enumerate(lines) if line.startswith("@@ "))
+            old_hook_bytes = "".join(line[1:] + "\n" for line in lines[header + 1:]).encode("utf8")
+            oid = hashlib.sha1(b"blob %d\0" % len(old_hook_bytes) + old_hook_bytes).hexdigest()
+            self.assertTrue(oid.startswith(OLD_HOOKS), oid)
+
+            self.loop.write_text(v020_loop, encoding="utf8")
+            self.hook.write_bytes(old_hook_bytes)
+            self.assertIn("installed", self.apply())
+            self.assertIn("requestHandoff: () => this.requestContextHandoff()",
+                          self.loop.read_text(encoding="utf8"))
+            self.assertIn("maybeGuardSessionAccumulation", self.hook.read_text(encoding="utf8"))
+            self.assertIn("uninstalled", self.uninstall())
+            self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+
+    def test_malformed_core_modules_fails_cleanly_without_modifying_host(self):
+        for payload in (b"{broken json", json.dumps({"sources": []}).encode("utf8")):
+            cm = self.write_core_modules(raw=payload)
+            self.assertIn("incompatible", self.check(2))
+            self.assertIn("incompatible", self.apply(2))
+            self.assertEqual(cm.read_bytes(), payload)
+            self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+            self.assertFalse(self.hook.exists())
+
+    def test_inspect_host_states(self):
+        from scripts.phase2.coopanion import inspect_host
+        info = inspect_host(self.app)
+        self.assertEqual(info, {
+            "version": "0.2.29",
+            "loop_patched": False,
+            "hook_present": False,
+            "core_modules_present": False,
+            "core_modules_shadows_loop": False,
+            "effective": False,
+        })
+
+        self.write_core_modules(include_loop=True)
+        info = inspect_host(self.app)
+        self.assertEqual(info["core_modules_present"], True)
+        self.assertEqual(info["core_modules_shadows_loop"], True)
+        self.assertEqual(info["effective"], False)
+
+        self.assertIn("installed", self.apply())
+        info = inspect_host(self.app)
+        self.assertEqual(info["loop_patched"], True)
+        self.assertEqual(info["hook_present"], True)
+        self.assertEqual(info["core_modules_present"], True)
+        self.assertEqual(info["core_modules_shadows_loop"], False)
+        self.assertEqual(info["effective"], True)
+
+        self.write_core_modules(include_loop=False, include_hook=True)
+        info = inspect_host(self.app)
+        self.assertEqual(info["core_modules_shadows_loop"], True)
+        self.assertEqual(info["effective"], False)
+
+        self.write_core_modules(include_loop=False, include_hook=False)
+        self.hook.unlink()
+        info = inspect_host(self.app)
+        self.assertEqual(info["loop_patched"], True)
+        self.assertEqual(info["hook_present"], False)
+        self.assertEqual(info["core_modules_shadows_loop"], False)
+        self.assertEqual(info["effective"], False)
 
 
 class SingleUserHistory(unittest.TestCase):

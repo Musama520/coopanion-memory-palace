@@ -152,21 +152,121 @@ def _has_retrieval_anchor(query: str, normalize_text=None) -> bool:
     return _has_technical_identifier(query)
 
 
-def _is_conversational_utterance(query: str, normalize_text) -> bool:
-    """识别纯寒暄或人称/语气词主导的日常交流句，防止进入短实体放行路径。"""
+def _is_salutation_or_en_chat(query: str, normalize_text) -> bool:
+    """识别纯寒暄、空白或纯英文日常短语（绝不进入任何放行路径）。"""
     norm = normalize_text(query).strip()
     stripped = re.sub(r"[？?！!。.~～,，、\s]+$", "", norm)
     if not stripped:
         return True
     if _SALUTATION_ONLY_RE.fullmatch(stripped):
         return True
-    if _CONVERSATIONAL_MARKER_RE.search(stripped):
-        return True
     if re.fullmatch(r"[a-z0-9\s'.,!?~-]+", norm):
         words = re.findall(r"[a-z]+", norm)
         if not words or all(word in _EN_CHAT_WORDS for word in words):
             return True
     return False
+
+
+def _is_conversational_utterance(query: str, normalize_text) -> bool:
+    """识别纯寒暄或人称/语气词主导的日常交流句，防止进入短实体放行路径。"""
+    if _is_salutation_or_en_chat(query, normalize_text):
+        return True
+    norm = normalize_text(query).strip()
+    stripped = re.sub(r"[？?！!。.~～,，、\s]+$", "", norm)
+    if _CONVERSATIONAL_MARKER_RE.search(stripped):
+        return True
+    return False
+
+
+def _select_conversational_entity_hits(
+    candidates,
+    analysis,
+    memories,
+    stats,
+    *,
+    threshold: float,
+    top_k: int,
+    normalize_text,
+    low_signal_terms,
+):
+    """路径 B-conv：含轻度人称/语气词的自然中文长句中，仅当命中高区分度、高分且聚焦的明确主题实体时有条件放行。"""
+    corpus_size = stats.size
+    if not candidates or corpus_size < 1:
+        return ()
+
+    effective_facets = tuple(
+        facet for facet in analysis.facets
+        if not facet.is_low_signal
+        and len(facet.raw) >= 2
+        and facet.raw not in low_signal_terms
+        and facet.raw not in _EN_CHAT_WORDS
+        and facet.raw not in _EN_FUNCTION_WORDS
+    )
+    if not effective_facets:
+        return ()
+
+    min_score = max(threshold * 2.0, 12.0)
+    memory_by_id = {item.memory_id: item for item in memories}
+    df = stats.df
+    max_idf = math.log(1.0 + (max(corpus_size, 1) - 0.5) / 1.5)
+    cap = min(top_k, 2)
+
+    accepted = []
+    for idx, hit in enumerate(candidates[:cap]):
+        if hit.score < min_score:
+            continue
+        item = memory_by_id.get(hit.memory_id)
+        if item is None:
+            continue
+        literal_terms = [
+            t for t in hit.matched_terms
+            if not t.startswith(_SYNTHETIC_TERM_PREFIXES)
+            and t not in low_signal_terms
+            and t not in _EN_CHAT_WORDS
+            and t not in _EN_FUNCTION_WORDS
+        ]
+        if not literal_terms:
+            continue
+        title_norm = normalize_text(f"{item.title} {' '.join(item.tags)}")
+        content_norm = normalize_text(item.content)
+        exact_title_facets = [f for f in effective_facets if f.raw in title_norm]
+        exact_body_facets = [f for f in effective_facets if f.raw in content_norm]
+        exact_facets = {f.raw for f in (*exact_title_facets, *exact_body_facets)}
+
+        if corpus_size < _SMALL_CORPUS_LIMIT:
+            if len(literal_terms) >= 2 and (exact_title_facets or len(exact_facets) >= 2):
+                accepted.append(hit)
+            continue
+
+        ratios = [
+            (math.log(1.0 + (corpus_size - df[t] + 0.5) / (df[t] + 0.5)) / max_idf) if df.get(t, 0) > 0 else 0.0
+            for t in literal_terms
+        ]
+        ratios.sort(reverse=True)
+        max_idf_ratio = ratios[0]
+        top_ratios = ratios[:4]
+        avg_top_idf = sum(top_ratios) / len(top_ratios)
+        runner_up = candidates[idx + 1].score if idx + 1 < len(candidates) else 0.0
+        focused = (runner_up <= 0.0) or (hit.score >= 1.35 * runner_up)
+        has_long_exact = any(len(raw) >= 3 for raw in exact_facets)
+
+        exact_clause_ok = (
+            bool(exact_facets)
+            and max_idf_ratio >= 0.80
+            and avg_top_idf >= 0.60
+            and (len(literal_terms) >= 2 or (has_long_exact and max_idf_ratio >= 0.85))
+            and (focused or len(exact_facets) >= 2 or bool(exact_title_facets))
+        )
+        # 自然中文长句常把人称/助词粘在同一语义块内，允许高区分度多词块字面命中穿透。
+        multi_term_ok = (
+            len(literal_terms) >= 3
+            and max_idf_ratio >= 0.85
+            and avg_top_idf >= 0.70
+            and (focused or hit.score >= max(threshold * 2.5, 16.0))
+        )
+        if exact_clause_ok or multi_term_ok:
+            accepted.append(hit)
+    return tuple(accepted)
 
 
 def _select_short_entity_hits(
@@ -650,17 +750,29 @@ def search(request: dict) -> dict:
         formal_reject_reason = retrieval.gate_reason if retrieval.no_match else dedup.reason
     else:
         scored_hits = tuple(hit for hit in dedup.hits if hit.score >= threshold)
+        compact_han = re.sub(r"[\s，,、。.!！?？~～…]+", "", normalize_text(query))
+        is_bare_short_han = bool(re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff]{1,4}", compact_han))
         if not scored_hits:
             formal_reject_reason = "below_relevance_threshold"
         elif _has_retrieval_anchor(query, normalize_text):
             formal_hits = scored_hits[:top_k]
-        elif _is_conversational_utterance(query, normalize_text) or re.fullmatch(
-            r"[\u3400-\u4dbf\u4e00-\u9fff]{1,4}",
-            re.sub(r"[\s，,、。.!！?？~～…]+", "", normalize_text(query)),
-        ):
-            # A bare short Han phrase alone is not evidence of recall intent.
-            # Explicit recall was handled above. In-memory follow-ups remain eligible.
+        elif _is_salutation_or_en_chat(query, normalize_text) or is_bare_short_han:
+            # Pure salutations and bare <=4 Han phrases alone are not evidence of recall intent.
             formal_reject_reason = "insufficient_retrieval_intent"
+        elif _is_conversational_utterance(query, normalize_text):
+            # Natural Chinese utterances with light pronouns/particles may still carry strong topical entities.
+            formal_hits = _select_conversational_entity_hits(
+                scored_hits,
+                analysis,
+                memories,
+                stats,
+                threshold=threshold,
+                top_k=top_k,
+                normalize_text=normalize_text,
+                low_signal_terms=LOW_SIGNAL_TERMS,
+            )
+            if not formal_hits:
+                formal_reject_reason = "insufficient_retrieval_intent"
         else:
             formal_hits = _select_short_entity_hits(
                 scored_hits,

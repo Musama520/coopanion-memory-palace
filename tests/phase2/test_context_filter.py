@@ -151,6 +151,67 @@ class SyntheticStoreTests(unittest.TestCase):
         self.assertTrue(low["fail_open"])
         self.assertEqual(low["injected_text"], "")
 
+    def test_bridge_conversational_entity_penetration_and_chitchat_rejection(self):
+        from phase2.runtime.snapshot import new_snapshot
+
+        conv_work = self.work / "conv-gate"
+        conv_store = conv_work / "index"
+        conv_corpus = conv_work / "corpus"
+        conv_corpus.mkdir(parents=True)
+        store = CoreMemoryStore(conv_store)
+        records = {}
+        docs = [
+            ("琥珀工坊清迈手工滤杯", "琥珀工坊在清迈老城北门定做手工陶瓷滤杯，釉色选了雾蓝色。"),
+            ("日常闲聊记录一", "今天好累啊想摸摸头休息一下，晚上早点睡觉。"),
+            ("日常闲聊记录二", "晚安呀哈哈在干嘛呢，刚吃完午饭有点困。"),
+            ("日常闲聊记录三", "今天天气不错，出门散步买了一杯冰水。"),
+            ("日常闲聊记录四", "最近有点忙，周末想在家打游戏放松。"),
+            ("日常闲聊记录五", "刚刚看了一会儿视频，准备去洗漱休息。"),
+            ("日常闲聊记录六", "中午吃了面条，下午继续看书做题。"),
+            ("日常闲聊记录七", "晚上风挺大的，出门记得带一件外套。"),
+            ("日常闲聊记录八", "今天地铁人好多，回到家已经很晚了。"),
+            ("日常闲聊记录九", "明天上午有课，定好闹钟别睡过头。"),
+            ("日常闲聊记录十", "周末整理了一下桌面和文件夹，清爽多了。"),
+            ("日常闲聊记录十一", "喝了杯热茶感觉舒服不少，继续加油。"),
+        ]
+        for i, (title, body) in enumerate(docs, 1):
+            mid, uid = f"chunk-{i:04}", f"conv-uid-{i}"
+            ref = {"msg_uid": uid, "run_id": "r-past", "source_file": "r-past/events.jsonl",
+                   "source_line": i, "call_id": None}
+            records[mid] = {"chunk_id": f"conv-source-{i}", "msg_uids": [uid],
+                            "run_ids": ["r-past"], "source_refs": [ref]}
+            store.create(memory_id=mid, title=title, updated_at="2026-01-01T00:00:00Z",
+                         content=body, source_slices=[uid], dedup_key=f"conv-source-{i}")
+        meta = conv_store / "phase2_index_meta.json"
+        meta.write_text(json.dumps({"backend": "phase1", "chunk_count": len(records), "memories": records},
+                                   ensure_ascii=False), encoding="utf-8")
+        messages = conv_corpus / "messages.jsonl"
+        messages.write_text("".join(json.dumps({"msg_uid": f"conv-uid-{i}", "source_cursor": i}) + "\n"
+                                    for i in range(1, len(docs) + 1)), encoding="utf-8")
+        snap = new_snapshot(conv_store, conv_corpus, {"runs": {}, "message_count": len(docs), "chunk_count": len(docs)})
+        (snap.index / meta.name).write_bytes(meta.read_bytes())
+        (snap.data / messages.name).write_bytes(messages.read_bytes())
+        snap.publish(store.list_all(), None)
+
+        for query in (
+            "你觉得琥珀工坊那个手工陶瓷滤杯怎么样啊？",
+            "我在清迈老城北门定做的手工陶瓷滤杯釉色是啥呢？",
+        ):
+            with self.subTest(positive_query=query):
+                res = self.bridge(query=query, store_root=str(conv_store), current_run_id="r-live")
+                self.assertTrue(res["accepted"], res)
+                self.assertEqual(res["hit_memory_ids"], ["chunk-0001"])
+                self.assertIn("雾蓝色", res["injected_text"])
+
+        for chitchat in ("我今天好累啊", "摸摸头", "你晚安呀", "在干嘛", "滤杯"):
+            with self.subTest(negative_query=chitchat):
+                # Lower threshold so candidates reach the intent gate and prove chitchat is still blocked.
+                res = self.bridge(
+                    query=chitchat, store_root=str(conv_store), current_run_id="r-live", relevance_threshold=1.0
+                )
+                self.assertFalse(res["accepted"], res)
+                self.assertEqual(res["reason"], "insufficient_retrieval_intent")
+
     def test_bridge_refusal_and_errors_return_empty_json_response(self):
         cases = [
             ({}, True, "missing_source_pointers"),

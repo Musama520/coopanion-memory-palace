@@ -1,5 +1,13 @@
 # 更新记录
 
+## v0.2.1 · 2026-12-25
+
+- **适配 Coopanion `0.2.30+` 模块缓存机制**：`coopanion.py --apply` 先对 `build/core-modules.json` 做 SHA-256 备份，再仅剔除 `build/cortico/src/core/loop.ts` 键使宿主自动回退加载磁盘补丁，其余预打包模块仍走内存缓存；`--check` 不再在被遮蔽时误报 `current`；`--uninstall` 校验同版本备份后逐字节无损还原。
+- **防历史无限堆积护栏**：`loop.ts` 接入点透传 `requestHandoff` 回调，Hook 监测原生会话记录数与估算 Token 水位（默认 `500` 条 / `120,000` tokens，含图片估算），超限时于当前批次自然结束后通知宿主执行归档交接，防止未来升级绕过补丁时积压历史一次性裸奔。
+- **历史图片折叠与打捞容量提升**：已完成的历史轮次自动折叠 `context.blobs` 图片附件与内联 `input_image`/`image_url` 分片（保留当前活跃轮原图与前缀缓存稳定），`pruned_turns` 上限由 18 提至 24。
+- **自然中文召回门控优化**：`search_bridge.py` 新增高区分度主题实体穿透逻辑，减少含常见人称或语气词的自然中文追问被误判为日常闲聊而漏召回，同时维持纯寒暄与短闲聊拒答门禁。
+- **一键只读健康体检**：新增 `scripts/phase2/health_report.py`（支持 `--json`），统一核查磁盘补丁与 `core-modules.json` 遮蔽、最新会话 Hook 静默失效告警、近期 `Eq_10pct`/缓存命中率/冷缓存/峰值及按 `folder_date_from` 过滤的索引滞后状态。
+
 ## v0.2.0-alpha.2 · 2026-12-12
 
 - Windows 安装时可接入已有桌面和开始菜单的 Coopanion 快捷方式，保留原图标和起始位置。通过这些入口启动会检查并恢复兼容的补丁。

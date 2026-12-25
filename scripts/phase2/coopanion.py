@@ -12,12 +12,105 @@ import sys
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / "patches/coopanion-context-hook.patch"
+CORE_MODULES_REL = Path("build/core-modules.json")
+CORE_LOOP_KEY = "build/cortico/src/core/loop.ts"
+CORE_HOOK_KEY = "build/cortico/src/core/memory_palace_hook.ts"
 # Recognize only previous releases of our own runtime file, ignoring CRLF.
-OLD_HOOKS = ("54584f7e6d47210c980deffa21c94915b2a3129e", "a297c4d", "baca949",
-             "7d3b550761632f2d6b0bfcb0566a8f14d1c7a395")
+OLD_HOOKS = (
+    "54584f7e6d47210c980deffa21c94915b2a3129e",
+    "a297c4d",
+    "baca949",
+    "7d3b550761632f2d6b0bfcb0566a8f14d1c7a395",
+    "b584149b65a45f82259473d55a367a0bcb50d815",
+    "c1f4a1eeeafac57e11d003fe3703629bb023203b",
+)
 
 
-def plan(app, uninstall=False):
+def _load_core_modules(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid core-modules.json") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
+        raise ValueError("unexpected core-modules.json format")
+    return data
+
+
+def _find_core_modules_backup(backup_dir, version, current_data):
+    if not backup_dir or not backup_dir.is_dir():
+        return None
+    pattern = f"{CORE_MODULES_REL.name}.coopanion-{version}-*.bak"
+    candidates = sorted(backup_dir.glob(pattern), key=lambda p: p.name, reverse=True)
+    for candidate in candidates:
+        try:
+            raw = candidate.read_bytes()
+            bak_data = json.loads(raw.decode("utf8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(bak_data, dict) or not isinstance(bak_data.get("sources"), dict):
+            continue
+        if CORE_LOOP_KEY not in bak_data["sources"]:
+            continue
+        if bak_data.get("packages") != current_data.get("packages"):
+            continue
+        stripped = {k: v for k, v in bak_data["sources"].items() if k not in (CORE_LOOP_KEY, CORE_HOOK_KEY)}
+        if stripped == current_data["sources"]:
+            return raw
+    return None
+
+
+def inspect_host(app):
+    """Read-only diagnostic summary of disk patch and core-modules.json loading state."""
+    resources = Path(app) / "resources/app"
+    package = json.loads((resources / "package.json").read_bytes())
+    if package.get("name") != "coopanion":
+        raise ValueError("unexpected application")
+    core = resources / "build/cortico/src/core"
+    loop = core / "loop.ts"
+    hook = core / "memory_palace_hook.ts"
+    core_modules = resources / CORE_MODULES_REL
+    loop_text = loop.read_text(encoding="utf8") if loop.is_file() else ""
+    loop_patched = (
+        loop_text.count("await applyMemoryPalaceHook(") == 1
+        and loop_text.count("from './memory_palace_hook.ts'") == 1
+    )
+    hook_present = hook.is_file()
+    core_modules_present = core_modules.is_file()
+    core_modules_shadows_loop = False
+    if core_modules_present:
+        cm_data = _load_core_modules(core_modules)
+        core_modules_shadows_loop = (
+            CORE_LOOP_KEY in cm_data["sources"] or CORE_HOOK_KEY in cm_data["sources"]
+        )
+    return {
+        "version": package["version"],
+        "loop_patched": loop_patched,
+        "hook_present": hook_present,
+        "core_modules_present": core_modules_present,
+        "core_modules_shadows_loop": core_modules_shadows_loop,
+        "effective": bool(loop_patched and hook_present and not core_modules_shadows_loop),
+    }
+
+
+def _loop_previous_variants(new):
+    """Known earlier call-site shapes so in-place upgrades and uninstalls stay lossless."""
+    variants = []
+    without_handoff = new.replace(
+        "        log, store: this.d.store, runId: (this.d.transcript as unknown as { run?: string } | undefined)?.run,\n"
+        "        requestHandoff: () => this.requestContextHandoff(),\n",
+        "        log, store: this.d.store, runId: (this.d.transcript as unknown as { run?: string } | undefined)?.run,\n",
+    )
+    for cand in (
+        without_handoff,
+        without_handoff.replace("log, store: this.d.store, runId:", "log, runId:"),
+        new.replace("log, store: this.d.store, runId:", "log, runId:"),
+    ):
+        if cand != new and cand not in variants:
+            variants.append(cand)
+    return variants
+
+
+def plan(app, uninstall=False, backup_dir=None):
     resources = app / "resources/app"
     package = json.loads((resources / "package.json").read_bytes())
     if package["name"] != "coopanion":
@@ -64,13 +157,20 @@ def plan(app, uninstall=False):
     for block in re.split(r"(?m)^@@ .*?\n", sections[1])[1:]:
         old = "".join(line[1:] for line in block.splitlines(True) if line.startswith((" ", "-")))
         new = "".join(line[1:] for line in block.splitlines(True) if line.startswith((" ", "+")))
+        previous_variants = _loop_previous_variants(new)
         if uninstall:
-            old, new = new, old
+            if content.count(old) == 1:
+                continue
+            matched = next((cand for cand in (new, *previous_variants) if cand.strip() and content.count(cand) == 1), None)
+            if matched is None:
+                raise ValueError("host API changed")
+            content = content.replace(matched, old, 1)
+            continue
         if content.count(new) == 1:
             continue
-        previous = new.replace("log, store: this.d.store, runId:", "log, runId:")
-        if previous != new and content.count(previous) == 1:
-            content = content.replace(previous, new, 1)
+        matched_prev = next((cand for cand in previous_variants if content.count(cand) == 1), None)
+        if matched_prev is not None:
+            content = content.replace(matched_prev, new, 1)
             continue
         if not old.strip() or content.count(old) != 1:
             raise ValueError("host API changed")
@@ -83,6 +183,30 @@ def plan(app, uninstall=False):
     if updated != original:
         # Remove the obsolete import before removing its export. Fresh installs write the Hook first.
         changes.insert(0 if migrating else len(changes), (loop, updated))
+
+    # Option A for Coopanion 0.2.30+: evict loop.ts from build/core-modules.json so modules.mjs
+    # falls back to tsx for the patched disk loop.ts + memory_palace_hook.ts while keeping all other
+    # precompiled modules cached in memory. Restore original bytes from backup on --uninstall.
+    core_modules = resources / CORE_MODULES_REL
+    if core_modules.is_file():
+        cm_data = _load_core_modules(core_modules)
+        shadowed = CORE_LOOP_KEY in cm_data["sources"] or CORE_HOOK_KEY in cm_data["sources"]
+        if not uninstall:
+            if shadowed:
+                updated_sources = {
+                    k: v for k, v in cm_data["sources"].items()
+                    if k not in (CORE_LOOP_KEY, CORE_HOOK_KEY)
+                }
+                updated_cm = {**cm_data, "sources": updated_sources}
+                updated_cm_bytes = json.dumps(
+                    updated_cm, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf8")
+                changes.append((core_modules, updated_cm_bytes))
+        elif CORE_LOOP_KEY not in cm_data["sources"]:
+            restored = _find_core_modules_backup(backup_dir, package["version"], cm_data)
+            if restored is not None:
+                changes.append((core_modules, restored))
+
     return package["version"], changes
 
 
@@ -131,18 +255,26 @@ def main():
             shortcuts(restore=True)
             if args.restore_shortcuts:
                 return 0
-        version, changes = plan(app, args.uninstall)
+        version, changes = plan(app, args.uninstall, backup_dir=args.backup_dir)
         if args.launch and not (app / "Coopanion.exe").is_file():
             raise ValueError("missing executable")
         if changes and not args.check:
             for path, data in changes:
                 install(path, data, args.backup_dir, version)
-            if plan(app, args.uninstall)[1]:
+            if plan(app, args.uninstall, backup_dir=args.backup_dir)[1]:
                 raise ValueError("verification failed")
         status = "current"
         if changes:
             status = "compatible" if args.check else "installed"
         print(version, "uninstalled" if args.uninstall else status)
+        if args.check:
+            info = inspect_host(app)
+            if info["core_modules_shadows_loop"]:
+                print("warning: build/core-modules.json shadows loop.ts; run --apply to evict cached loop.ts")
+        if args.uninstall:
+            cm_path = app / "resources/app" / CORE_MODULES_REL
+            if cm_path.is_file() and CORE_LOOP_KEY not in _load_core_modules(cm_path)["sources"]:
+                print("warning: no matching core-modules.json backup found; disk loop.ts restored and will load via tsx")
         if args.apply and (app / "Coopanion.exe").is_file():
             shortcuts(restore=False)
         if args.launch:

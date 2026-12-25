@@ -100,3 +100,20 @@ if($env:TEST_TARGET){
         self.cli("--apply")
         self.assertEqual([p.read_bytes() for p in self.links], before)
         self.assertFalse(missing.exists())
+
+    def test_apply_and_uninstall_with_core_modules_restores_links_and_bytes(self):
+        cm = self.host.write_core_modules(include_loop=True)
+        original_cm = cm.read_bytes()
+        self.cli("--apply")
+        for link in self.links:
+            _, args, _, _, _ = self.shortcut(link)
+            self.assertIn("--launch", args)
+        after_apply = json.loads(cm.read_text(encoding="utf8"))
+        self.assertNotIn("build/cortico/src/core/loop.ts", after_apply["sources"])
+        self.assertIn("build/cortico/src/core/other.ts", after_apply["sources"])
+        self.assertEqual(after_apply["packages"], {"fixture-pkg": {"version": "1.0.0"}})
+
+        self.cli("--uninstall")
+        self.assertEqual([p.read_bytes() for p in self.links], self.original)
+        self.assertEqual(cm.read_bytes(), original_cm)
+        self.assertEqual(self.host.loop.read_text(encoding="utf8"), self.host.clean)

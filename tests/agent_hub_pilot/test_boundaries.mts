@@ -350,3 +350,248 @@ test('T3 pruned_turns salvages private qq_send, pet_say and console_send replies
   assert.ok(!serialized.includes('缺少目标字段绝不能混进来'));
   assert.ok(!serialized.includes('又开 MC 啦'));
 });
+
+function guardConfig(name: string, overrides: Record<string, unknown>) {
+  const path = join(work, name + '.json');
+  writeFileSync(path, JSON.stringify({
+    ...pilotConfig(join(work, 'uncreated-guard-store'), settings),
+    ...overrides,
+  }), { flag: 'wx' });
+  return path;
+}
+
+function dialogueRecords(rounds: number, opts: { userText?: (i: number) => string; imageRounds?: Set<number> } = {}) {
+  const out: any[] = [head];
+  for (let i = 1; i <= rounds; i++) {
+    const text = opts.userText ? opts.userText(i) : `Guard dialogue question ${i}`;
+    if (opts.imageRounds?.has(i)) {
+      const entry = record({
+        type: 'message',
+        role: 'user',
+        id: `guard-r${i}-user`,
+        status: 'completed',
+        content: [
+          { type: 'input_text', text },
+          { type: 'input_image', image_url: 'data:image/png;base64,synthetic' },
+        ],
+      });
+      out.push(entry);
+    } else {
+      out.push(say(i, 'user', text));
+    }
+    if (i < rounds) out.push(say(i, 'assistant', `Guard dialogue answer ${i}`));
+  }
+  return out;
+}
+
+test('T4 session guard does not call requestHandoff when below both limits', async () => {
+  const config = guardConfig('t4-below-limits', { max_session_records: 100, max_native_tokens: 50_000 });
+  const records = dialogueRecords(16);
+  const events: any[] = [];
+  let handoffCalls = 0;
+  const result = await runFixture(config, records, {
+    log: { emit: (...args: any[]) => events.push(args[2]) },
+    requestHandoff: () => { handoffCalls++; return true; },
+  });
+  assert.equal(handoffCalls, 0);
+  assert.equal(events.filter(e => e?.event === 'memory_palace_session_guard').length, 0);
+  assert.deepEqual(validatePairing(result), []);
+  // 16 turns (recent=10, step=6) still drops the oldest 6 turns (12 records).
+  assert.equal(result.length, records.length - 12);
+});
+
+test('T4 session guard triggers on max_session_records when prunedRecords > 0 and still returns pruned request', async () => {
+  const config = guardConfig('t4-over-records', { max_session_records: 20, max_native_tokens: 50_000 });
+  const records = dialogueRecords(16);
+  const events: any[] = [];
+  let handoffCalls = 0;
+  const result = await runFixture(config, records, {
+    log: { emit: (...args: any[]) => events.push(args[2]) },
+    requestHandoff: () => { handoffCalls++; return true; },
+  });
+  assert.equal(handoffCalls, 1);
+  const guardEvents = events.filter(e => e?.event === 'memory_palace_session_guard');
+  assert.equal(guardEvents.length, 1);
+  assert.deepEqual(guardEvents[0].data, {
+    nativeRecords: records.length,
+    prunedRecords: 12,
+    maxSessionRecords: 20,
+    maxNativeTokens: 50_000,
+  });
+  assert.deepEqual(validatePairing(result), []);
+  assert.deepEqual(result, [head, ...records.slice(13)]);
+});
+
+test('T4 session guard triggers on max_native_tokens via long text or input_image parts', async () => {
+  // Long CJK + ASCII text exceeds max_native_tokens while record count stays below max_session_records.
+  const textConfig = guardConfig('t4-over-tokens-text', { max_session_records: 500, max_native_tokens: 1000 });
+  const longRecords = dialogueRecords(16, { userText: i => `轮次${i} ` + '记忆'.repeat(150) });
+  const textEvents: any[] = [];
+  let textCalls = 0;
+  const textResult = await runFixture(textConfig, longRecords, {
+    log: { emit: (...args: any[]) => textEvents.push(args[2]) },
+    requestHandoff: () => { textCalls++; return true; },
+  });
+  assert.equal(textCalls, 1);
+  const textGuard = textEvents.filter(e => e?.event === 'memory_palace_session_guard');
+  assert.equal(textGuard.length, 1);
+  assert.ok(textGuard[0].data.estimatedNativeTokens > 1000);
+  assert.equal(textGuard[0].data.prunedRecords, 12);
+  assert.deepEqual(textResult, [head, ...longRecords.slice(13)]);
+
+  // input_image content parts add estimated tokens (1200 per image) and trigger the guard.
+  const imgConfig = guardConfig('t4-over-tokens-image', { max_session_records: 500, max_native_tokens: 1000 });
+  const imgRecords = dialogueRecords(16, { imageRounds: new Set([2]) });
+  const imgEvents: any[] = [];
+  let imgCalls = 0;
+  const imgResult = await runFixture(imgConfig, imgRecords, {
+    log: { emit: (...args: any[]) => imgEvents.push(args[2]) },
+    requestHandoff: () => { imgCalls++; return true; },
+  });
+  assert.equal(imgCalls, 1);
+  const imgGuard = imgEvents.filter(e => e?.event === 'memory_palace_session_guard');
+  assert.equal(imgGuard.length, 1);
+  assert.ok(imgGuard[0].data.estimatedNativeTokens > 1000);
+  assert.deepEqual(imgResult, [head, ...imgRecords.slice(13)]);
+});
+
+test('T4 session guard never calls requestHandoff when prunedRecords is zero', async () => {
+  const config = guardConfig('t4-no-prune', { max_session_records: 1, max_native_tokens: 1 });
+  const records = dialogueRecords(10);
+  const events: any[] = [];
+  let handoffCalls = 0;
+  const result = await runFixture(config, records, {
+    log: { emit: (...args: any[]) => events.push(args[2]) },
+    requestHandoff: () => { handoffCalls++; return true; },
+  });
+  assert.equal(handoffCalls, 0);
+  assert.equal(events.filter(e => e?.event === 'memory_palace_session_guard').length, 0);
+  assert.deepEqual(result, records);
+});
+
+test('T4 session guard is disabled when both limits are zero', async () => {
+  const config = guardConfig('t4-disabled', { max_session_records: 0, max_native_tokens: 0 });
+  const records = dialogueRecords(16);
+  const events: any[] = [];
+  let handoffCalls = 0;
+  const result = await runFixture(config, records, {
+    log: { emit: (...args: any[]) => events.push(args[2]) },
+    requestHandoff: () => { handoffCalls++; return true; },
+  });
+  assert.equal(handoffCalls, 0);
+  assert.equal(events.filter(e => e?.event === 'memory_palace_session_guard').length, 0);
+  assert.deepEqual(result, [head, ...records.slice(13)]);
+});
+
+test('T4 requestHandoff returning false suppresses duplicate session guard log', async () => {
+  const config = guardConfig('t4-handoff-false', { max_session_records: 10, max_native_tokens: 50_000 });
+  const records = dialogueRecords(16);
+  const events: any[] = [];
+  let handoffCalls = 0;
+  const result = await runFixture(config, records, {
+    log: { emit: (...args: any[]) => events.push(args[2]) },
+    requestHandoff: () => { handoffCalls++; return false; },
+  });
+  assert.equal(handoffCalls, 1);
+  assert.equal(events.filter(e => e?.event === 'memory_palace_session_guard').length, 0);
+  assert.deepEqual(result, [head, ...records.slice(13)]);
+});
+
+test('T4 requestHandoff throwing fails open without affecting pruned output', async () => {
+  const config = guardConfig('t4-handoff-throw', { max_session_records: 10, max_native_tokens: 50_000 });
+  const records = dialogueRecords(16);
+  const events: any[] = [];
+  let handoffCalls = 0;
+  const result = await runFixture(config, records, {
+    log: { emit: (...args: any[]) => events.push(args[2]) },
+    requestHandoff: () => { handoffCalls++; throw new Error('synthetic handoff failure'); },
+  });
+  assert.equal(handoffCalls, 1);
+  assert.equal(events.filter(e => e?.event === 'memory_palace_session_guard').length, 0);
+  assert.deepEqual(validatePairing(result), []);
+  assert.deepEqual(result, [head, ...records.slice(13)]);
+});
+
+test('T4 invalid negative or non-integer guard limits fail open preserving outbound reference', async () => {
+  const records = dialogueRecords(16);
+  const cases = [
+    { max_session_records: -1 },
+    { max_session_records: 1.5 },
+    { max_session_records: '10' },
+    { max_native_tokens: -1 },
+    { max_native_tokens: 2.5 },
+    { max_native_tokens: '100' },
+  ];
+  for (const [idx, overrides] of cases.entries()) {
+    const config = guardConfig(`t4-invalid-${idx}`, overrides);
+    let handoffCalls = 0;
+    const result = await runFixture(config, records, {
+      requestHandoff: () => { handoffCalls++; return true; },
+    });
+    assert.strictEqual(result, records, JSON.stringify(overrides));
+    assert.equal(handoffCalls, 0, JSON.stringify(overrides));
+  }
+});
+
+test('T5 completed historical images and image blobs are folded while active turn images stay intact', async () => {
+  const config = guardConfig('t5-image-fold', { max_session_records: 500, max_native_tokens: 120_000 });
+  const pastUserImg = record({
+    type: 'message', role: 'user', id: 'past-img-user', status: 'completed',
+    content: [
+      { type: 'input_text', text: 'Look at this old photo [blob:img-old]' },
+      { type: 'input_image', image_url: 'data:image/png;base64,OLD_INLINE_IMG' },
+    ],
+  }, {
+    blobs: [
+      { handle: 'blob:img-old', mime: 'image/png' },
+      { handle: 'blob:doc-keep', mime: 'application/pdf' },
+    ],
+  });
+  const pastToolCall = named(functionCall('img-tool-1', 'read_media', '{}'), 'img-tool-1-call');
+  const pastToolOut = record({
+    type: 'function_call_output', id: 'img-tool-1-out', call_id: 'img-tool-1', status: 'completed',
+    output: [
+      { type: 'input_text', text: 'tool caption' },
+      { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,OLD_TOOL_IMG' } },
+    ],
+  });
+  const pastReply = say(1, 'assistant', 'Saw the old photo.');
+  const activeUserImg = record({
+    type: 'message', role: 'user', id: 'active-img-user', status: 'completed',
+    content: [
+      { type: 'input_text', text: 'Now look at this fresh photo [blob:img-new]' },
+      { type: 'input_image', image_url: 'data:image/png;base64,LIVE_INLINE_IMG' },
+    ],
+  }, {
+    blobs: [{ handle: 'blob:img-new', mime: 'image/png' }],
+  });
+
+  const records = [head, pastUserImg, pastToolCall, pastToolOut, pastReply, activeUserImg];
+  const before = JSON.stringify(records);
+  const result = await runFixture(config, records, { runId: 'r-t5-images' });
+  assert.equal(JSON.stringify(records), before, 'Hook mutated original image records');
+  assert.deepEqual(validatePairing(result), []);
+
+  // Completed turn: image blob stripped (non-image PDF blob retained), inline images folded deterministically.
+  const foldedUser = result[1];
+  assert.deepEqual(foldedUser.context.blobs, [{ handle: 'blob:doc-keep', mime: 'application/pdf' }]);
+  assert.deepEqual(foldedUser.item.content, [
+    { type: 'input_text', text: 'Look at this old photo [blob:img-old]' },
+    { type: 'input_text', text: '[已折叠: 历史图片]' },
+  ]);
+  const foldedToolOut = result[3];
+  assert.deepEqual(foldedToolOut.item.output, [
+    { type: 'input_text', text: 'tool caption' },
+    { type: 'input_text', text: '[已折叠: 历史图片]' },
+  ]);
+
+  // Active turn: live image blob and inline input_image remain completely intact.
+  assert.deepEqual(result.at(-1), activeUserImg);
+
+  // Prefix byte-stability: once turn 2 finishes and turn 3 arrives, folded turn 1 stays byte-identical.
+  const nextRecords = [...records, say(2, 'assistant', 'Saw the fresh photo.'), say(3, 'user', 'Next question')];
+  const nextResult = await runFixture(config, nextRecords, { runId: 'r-t5-images' });
+  assert.equal(JSON.stringify(nextResult.slice(0, 5)), JSON.stringify(result.slice(0, 5)));
+  assert.equal(nextResult[5].context.blobs, undefined);
+  assert.deepEqual(nextResult[5].item.content[1], { type: 'input_text', text: '[已折叠: 历史图片]' });
+});

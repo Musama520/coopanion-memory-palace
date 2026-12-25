@@ -10,7 +10,7 @@ index 3f93aab..a06910d 100644
  
  import { estimateTokens, nowIso, prefixFingerprint, renderEventLines } from './util.ts';
  
-@@ -1266,16 +1267,21 @@ export class MainLoop {
+@@ -1266,16 +1267,22 @@ export class MainLoop {
        let assistant: ContextRecord[];
        let incomplete: IncompleteTurnContext | undefined;
        let meters: TokenMeters | null = null;
@@ -18,6 +18,7 @@ index 3f93aab..a06910d 100644
 +      const nativeOutbound = this.outboundMessages();
 +      const requestOutbound = await applyMemoryPalaceHook(nativeOutbound, {
 +        log, store: this.d.store, runId: (this.d.transcript as unknown as { run?: string } | undefined)?.run,
++        requestHandoff: () => this.requestContextHandoff(),
 +      });
 +      // Opening metrics below also use the actual request view.
 +      const outbound = requestOutbound;
@@ -1105,10 +1106,10 @@ index 0000000..a890af4
 +});
 diff --git a/src/core/memory_palace_hook.ts b/src/core/memory_palace_hook.ts
 new file mode 100644
-index 0000000..b584149
+index 0000000..473b615
 --- /dev/null
 +++ b/src/core/memory_palace_hook.ts
-@@ -0,0 +1,761 @@
+@@ -0,0 +1,886 @@
 +import { spawn } from 'node:child_process';
 +import { readFile } from 'node:fs/promises';
 +import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -1125,8 +1126,11 @@ index 0000000..b584149
 +]);
 +const PET_STAGE_CUE = /^【[^】\r\n]{1,24}】\s*/;
 +const MAX_HISTORY_OUTPUT_CHARS = 1500;
-+const MAX_PRUNED_TURNS = 18;
++const MAX_PRUNED_TURNS = 24;
 +const MAX_PRUNED_TURN_FIELD_CHARS = 400;
++const DEFAULT_MAX_SESSION_RECORDS = 500;
++const DEFAULT_MAX_NATIVE_TOKENS = 120_000;
++const IMAGE_PART_ESTIMATED_TOKENS = 1200;
 +const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 +const startupSyncRuns = new Map<string, 'pending' | 'succeeded' | 'failed' | { retryAt: number }>();
 +
@@ -1143,6 +1147,8 @@ index 0000000..b584149
 +  recent_window_turns: number;
 +  prune_chunk_size: number;
 +  always_prune: boolean;
++  max_session_records: number;
++  max_native_tokens: number;
 +  relevance_threshold: number;
 +  top_k: number;
 +  timeout_ms: number;
@@ -1171,6 +1177,7 @@ index 0000000..b584149
 +  store?: Pick<EventStoreReader, 'get'>;
 +  log?: Pick<Logger, 'emit'>;
 +  runId?: string;
++  requestHandoff?: () => boolean | void;
 +}
 +
 +// SessionLog clones records when appending and deserializes them on restart.
@@ -1205,13 +1212,16 @@ index 0000000..b584149
 +  if (!raw || typeof raw !== 'object' || (raw as Partial<HookSettings>).enabled !== true) return null;
 +  const settings = {
 +    max_injection_chars: 1500, recent_window_turns: 10, prune_chunk_size: 6, always_prune: true,
++    max_session_records: DEFAULT_MAX_SESSION_RECORDS, max_native_tokens: DEFAULT_MAX_NATIVE_TOKENS,
 +    relevance_threshold: 6, top_k: 3, timeout_ms: 1500, python_exe: 'python', ...raw,
 +  } as HookSettings;
 +  const integers = [
 +    settings.max_injection_chars, settings.recent_window_turns,
 +    settings.prune_chunk_size, settings.top_k, settings.timeout_ms,
 +  ];
++  const guardLimits = [settings.max_session_records, settings.max_native_tokens];
 +  if (!integers.every(n => Number.isSafeInteger(n) && n > 0)
++      || !guardLimits.every(n => Number.isSafeInteger(n) && n >= 0)
 +      || typeof settings.always_prune !== 'boolean'
 +      || (settings.startup_incremental_index !== undefined && typeof settings.startup_incremental_index !== 'boolean')
 +      || settings.max_injection_chars < 120 || settings.timeout_ms > 2_147_483_647
@@ -1487,6 +1497,41 @@ index 0000000..b584149
 +  return { ...withText(entry, text), context: { ...entry.context, frame: { events: refs } } };
 +}
 +
++function isImagePart(part: unknown): boolean {
++  if (!part || typeof part !== 'object') return false;
++  const kind = (part as { type?: unknown }).type;
++  return kind === 'input_image' || kind === 'image_url' || kind === 'image';
++}
++
++function isImageBlob(blob: unknown): boolean {
++  return Boolean(blob && typeof blob === 'object' && typeof (blob as { mime?: unknown }).mime === 'string'
++    && (blob as { mime: string }).mime.startsWith('image/'));
++}
++
++// 折叠已完成历史轮次中的图片载荷（同时覆盖 context.blobs 图片附件与内联 input_image/image_url 分片），
++// 保留当前活跃轮次原图与文本中的 [blob ...] 占位引用，确保后续各轮前缀稳定不破坏缓存。
++function foldImages(entry: ContextRecord): ContextRecord {
++  let next = entry;
++  const blobs = next.context.blobs;
++  if (Array.isArray(blobs) && blobs.some(isImageBlob)) {
++    const kept = blobs.filter(blob => !isImageBlob(blob));
++    const { blobs: _drop, ...restContext } = next.context;
++    next = { ...next, context: kept.length ? { ...restContext, blobs: kept } : restContext };
++  }
++  const item = next.item;
++  if (item.type === 'message' && Array.isArray(item.content) && item.content.some(isImagePart)) {
++    const placeholder = item.role === 'assistant'
++      ? { type: 'output_text', text: '[已折叠: 历史图片]', annotations: [] }
++      : { type: 'input_text', text: '[已折叠: 历史图片]' };
++    const content = item.content.map(part => (isImagePart(part) ? placeholder : part));
++    next = { ...next, item: { ...item, content } as ContextRecord['item'] };
++  } else if (item.type === 'function_call_output' && Array.isArray(item.output) && item.output.some(isImagePart)) {
++    const output = item.output.map(part => (isImagePart(part) ? { type: 'input_text', text: '[已折叠: 历史图片]' } : part));
++    next = { ...next, item: { ...item, output } as ContextRecord['item'] };
++  }
++  return next;
++}
++
 +function foldOutput(entry: ContextRecord, name: string): ContextRecord {
 +  const output = itemText(entry.item);
 +  if (output.length <= MAX_HISTORY_OUTPUT_CHARS) return entry;
@@ -1524,7 +1569,7 @@ index 0000000..b584149
 +    }
 +    if (turn.hasNonChatFrame && !turn.hasDialogue) continue;
 +    for (let j = turn.index; j < end; j++) {
-+      const entry = withoutReasoning(records[j]);
++      const entry = foldImages(withoutReasoning(records[j]));
 +      const { item, context } = entry;
 +      if (item.type === 'reasoning') continue;
 +      if (item.type === 'function_call' || item.type === 'function_call_output') {
@@ -1782,8 +1827,88 @@ index 0000000..b584149
 +  });
 +}
 +
++function estimateTextTokens(text: string): number {
++  let cjk = 0;
++  let other = 0;
++  for (const ch of text) {
++    const code = ch.codePointAt(0) ?? 0;
++    if ((code >= 0x4e00 && code <= 0x9fff)
++        || (code >= 0x3000 && code <= 0x30ff)
++        || (code >= 0xff00 && code <= 0xffef)) cjk++;
++    else other++;
++  }
++  return Math.ceil(cjk * 0.6 + other * 0.3);
++}
++
++function countImageParts(entry: ContextRecord): number {
++  let images = 0;
++  const { item, context } = entry;
++  if (Array.isArray(context.blobs)) {
++    for (const blob of context.blobs) {
++      if (isImageBlob(blob)) images++;
++    }
++  }
++  if ('content' in item && Array.isArray(item.content)) {
++    for (const part of item.content) {
++      if (isImagePart(part)) images++;
++    }
++  } else if (item.type === 'function_call_output' && Array.isArray(item.output)) {
++    for (const part of item.output) {
++      if (isImagePart(part)) images++;
++    }
++  }
++  return images;
++}
++
++// 估算未裁剪原生对话历史（跳过系统前缀与历史推理）的近似 Token 量，仅用于防磁盘会话无限积压护栏。
++function estimateNativeHistoryTokens(records: readonly ContextRecord[], fromIndex: number): number {
++  let total = 0;
++  for (let i = fromIndex; i < records.length; i++) {
++    const entry = records[i];
++    const { item } = entry;
++    if (item.type === 'reasoning') continue;
++    const payload = item.type === 'function_call' ? `${item.name}${item.arguments}` : itemText(item);
++    total += 8 + estimateTextTokens(payload) + countImageParts(entry) * IMAGE_PART_ESTIMATED_TOKENS;
++  }
++  return total;
++}
++
++// Hook 长期压低出站请求时，宿主的 usage anchor 停在低位而不会主动交接，导致磁盘 session 无限堆积。
++// 仅在确实发生裁剪（prunedRecords > 0）且超过安全水位时，请求宿主在当前批次结束后自然交接归档。
++function maybeGuardSessionAccumulation(
++  outbound: readonly ContextRecord[],
++  fromIndex: number,
++  prunedRecords: number,
++  settings: HookSettings,
++  requestHandoff?: HookOptions['requestHandoff'],
++  log?: Pick<Logger, 'emit'>,
++): void {
++  if (typeof requestHandoff !== 'function' || prunedRecords <= 0) return;
++  const recordLimit = settings.max_session_records;
++  const tokenLimit = settings.max_native_tokens;
++  if (recordLimit === 0 && tokenLimit === 0) return;
++  const overRecords = recordLimit > 0 && outbound.length > recordLimit;
++  const estimatedTokens = !overRecords && tokenLimit > 0 ? estimateNativeHistoryTokens(outbound, fromIndex) : null;
++  const overTokens = estimatedTokens !== null && estimatedTokens > tokenLimit;
++  if (!overRecords && !overTokens) return;
++  try {
++    const scheduled = requestHandoff();
++    if (scheduled === false) return;
++    log?.emit?.('info', 'Memory Palace requested session handoff guard', {
++      event: 'memory_palace_session_guard',
++      data: {
++        nativeRecords: outbound.length,
++        prunedRecords,
++        ...(overTokens ? { estimatedNativeTokens: estimatedTokens } : {}),
++        maxSessionRecords: recordLimit,
++        maxNativeTokens: tokenLimit,
++      },
++    });
++  } catch { /* 护栏异常不能影响当前裁剪请求。 */ }
++}
++
 +export async function applyMemoryPalaceHook(
-+  outbound: ContextRecord[], { log, runId, store }: HookOptions = {},
++  outbound: ContextRecord[], { log, runId, store, requestHandoff }: HookOptions = {},
 +): Promise<ContextRecord[]> {
 +  const configPath = hookConfigPath();
 +  try {
@@ -1796,6 +1921,7 @@ index 0000000..b584149
 +    if (!bounds) return outbound;
 +
 +    const prunedRecords = bounds.end - bounds.start;
++    maybeGuardSessionAccumulation(outbound, bounds.start, prunedRecords, settings, requestHandoff, log);
 +    const retainedHistory = foldHistory(outbound, bounds);
 +    const currentTurn = outbound.slice(bounds.insertAt);
 +    const pruneOnly = (): ContextRecord[] => {
