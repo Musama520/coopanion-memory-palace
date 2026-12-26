@@ -466,7 +466,15 @@ class PatchScopeTests(unittest.TestCase):
         self.assertIn("+++ b/src/core/loop.ts", patch)
         loop = re.split(r"^diff --git ", patch, flags=re.M)[1]
         ranges = re.findall(r"^@@ -(\d+),(\d+) \+\d+,\d+ @@", loop, re.M)
-        self.assertEqual(ranges, [("72", "6"), ("1266", "16")])
+        self.assertEqual(ranges, [("72", "6"), ("1186", "6"), ("1292", "16"), ("1432", "6"), ("1472", "7")])
+        # Only observe the call choices. Never dispatch, change, or replay them.
+        self.assertEqual(loop.count("const memorySearch: MemorySearch = {};"), 1)
+        self.assertEqual(loop.count("memorySearch.tool?.name === call.name"), 1)
+        self.assertNotIn("this.toolDefs.push", loop)
+        observation = loop[loop.index("@@ -1432,6"):loop.index("@@ -1472,7")]
+        self.assertEqual([line for line in observation.splitlines() if line.startswith(("+", "-"))], [
+            "+      observeMemoryPalaceResponse(mpAudit, { round: roundNo, calls, meters, incomplete: !!incomplete, log });"
+        ])
         # Only the invocation gets the host reader. The session format is unchanged.
         self.assertEqual(loop.count("store: this.d.store"), 1)
         self.assertNotIn("markMemoryPeer", patch)

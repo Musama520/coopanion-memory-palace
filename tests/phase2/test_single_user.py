@@ -49,8 +49,8 @@ class Launcher(unittest.TestCase):
         return result.stdout
 
     def uninstall(self, expected=0):
-        result = subprocess.run([sys.executable, "-B", CLI, "--app", self.app,
-                                 "--backup-dir", self.backup, "--uninstall"],
+        result = subprocess.run([sys.executable, "-I", "-B", CLI, "--app", self.app,
+                                 "--backup-dir", self.backup, "--shortcut-dir", self.base / "shortcuts", "--uninstall"],
                                 capture_output=True, text=True, encoding="utf8", timeout=20)
         self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
         return result.stdout
@@ -70,6 +70,44 @@ class Launcher(unittest.TestCase):
         data = json.dumps(payload, indent=2).encode("utf8")
         cm.write_bytes(data)
         return cm
+
+    def test_broken_loader_is_not_current(self):
+        self.apply()
+        resources = self.app / "resources/app"
+        (resources / "core").mkdir()
+        (resources / "core/modules.mjs").write_text("throw new Error('broken loader');\n")
+        self.write_core_modules(include_loop=False)
+        before = self.loop.read_bytes(), self.hook.read_bytes()
+        result = self.check(2)
+        self.assertIn("runtime", result)
+        self.assertEqual((self.loop.read_bytes(), self.hook.read_bytes()), before)
+
+    def test_failed_live_probe_never_launches_executable(self):
+        from unittest.mock import patch
+        from scripts.phase2 import coopanion
+        self.apply()
+        (self.app / "Coopanion.exe").touch()
+        args = ["coopanion.py", "--launch", "--app", str(self.app), "--backup-dir", str(self.backup)]
+        with patch.object(sys, "argv", args), patch.object(coopanion, "runtime_command", return_value=["node"]), \
+                patch.object(coopanion, "probe_runtime", side_effect=ValueError("probe failed")) as probe, \
+                patch.object(subprocess, "Popen") as start:
+            self.assertEqual(coopanion.main(), 2)
+            probe.assert_called_once()
+            start.assert_not_called()
+
+    def test_restore_refuses_ambiguous_backups_or_different_metadata(self):
+        from scripts.phase2.coopanion import _find_core_modules_backup, CORE_LOOP_KEY
+        self.backup.mkdir()
+        current = {"sources": {"other": "ok"}, "extra": 1}
+        for i, extra in enumerate([2, 1, 1]):
+            candidate = self.backup / f"core-modules.json.coopanion-0.2.29-{i}.bak"
+            obj = {"sources": {"other": "ok", CORE_LOOP_KEY: str(i)}, "extra": extra}
+            candidate.write_bytes(json.dumps(obj).encode())
+            result = _find_core_modules_backup(self.backup, "0.2.29", current)
+            if i == 1:
+                self.assertEqual(result, candidate.read_bytes())
+            else:
+                self.assertIsNone(result)
 
     def test_updated_host_is_patched_once(self):
         self.assertIn("installed", self.apply())
@@ -102,6 +140,71 @@ class Launcher(unittest.TestCase):
         self.assertIn("incompatible", self.apply(2))
         self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
         self.assertFalse(self.hook.exists())
+
+    @staticmethod
+    def as_v025(source):
+        return source.replace("MEMORY_SEARCH_SCHEMA, type MemorySearch, ", "").replace(
+            "    const memorySearch: MemorySearch = {};\n", "").replace("        memorySearch,\n", "").replace(
+            "      const perRound = memorySearch.tool ? [...schemas, MEMORY_SEARCH_SCHEMA] : schemas;\n", ""
+        ).replace("prepareMemoryPalaceTools(perRound,", "prepareMemoryPalaceTools(schemas,").replace(
+            "\n          ?? (memorySearch.tool?.name === call.name ? memorySearch.tool : undefined);", ";")
+
+    def test_v025_hook_upgrade_and_uninstall(self):
+        from scripts.phase2.coopanion import OLD_HOOKS, inspect_host
+        self.assertIn("137cf6018cfc2571d1152fac3038e3fcfa327e01", OLD_HOOKS)
+        self.apply()
+        current = self.loop.read_text(encoding="utf8")
+        before = self.as_v025(current)
+        self.assertNotIn("memorySearch", before)
+        self.loop.write_text(before, encoding="utf8")
+        self.assertFalse(inspect_host(self.app)["effective"])
+        self.assertIn("installed", self.apply())
+        self.assertEqual(self.loop.read_text(encoding="utf8"), current)
+        self.assertIn("current", self.apply())
+        self.loop.write_text(before, encoding="utf8")
+        self.uninstall()
+        self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+
+    @classmethod
+    def as_v024(cls, source):
+        return cls.as_v025(source).replace("observeMemoryPalaceResponse, ", "").replace(
+            "        request: { round: roundNo, schemas, hardTokens: () => this.d.context.hardTokens() },\n", ""
+        ).replace("      observeMemoryPalaceResponse(mpAudit, { round: roundNo, calls, meters, incomplete: !!incomplete, log });\n", "")
+
+    def test_v024_hook_upgrade_and_old_callsite_uninstall(self):
+        from scripts.phase2.coopanion import OLD_HOOKS, inspect_host
+        self.assertIn("eee044ca12d5b5710baee25645074a6634c733a9", OLD_HOOKS)
+        self.apply()
+        current = self.loop.read_text(encoding="utf8")
+        before = self.as_v024(current)
+        self.assertNotIn("observeMemoryPalaceResponse", before)
+        self.loop.write_text(before, encoding="utf8")
+        self.assertFalse(inspect_host(self.app)["effective"])
+        self.assertIn("compatible", self.check())
+        self.assertIn("installed", self.apply())
+        self.assertEqual(self.loop.read_text(encoding="utf8"), current)
+        self.assertIn("current", self.apply())
+        self.loop.write_text(before, encoding="utf8")
+        self.uninstall()
+        self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
+
+    def test_v023_callsite_upgrades_without_repeating_the_guard(self):
+        self.apply()
+        current = self.loop.read_text(encoding="utf8")
+        v024 = self.as_v024(current)
+        self.assertIn('prepareMemoryPalaceTools(schemas, mpAudit)', v024)
+        v023 = v024.replace("prepareMemoryPalaceTools, ", "").replace(
+            "      const requestSchemas = prepareMemoryPalaceTools(schemas, mpAudit);\n", "").replace(
+            "schemas: requestSchemas,", "schemas,").replace(
+            "responseRequest(spec, requestOutbound, requestSchemas)", "responseRequest(spec, requestOutbound, schemas)")
+        self.assertNotEqual(v023, v024)
+        self.loop.write_text(v023, encoding="utf8")
+        self.assertIn("compatible", self.check())
+        self.assertIn("installed", self.apply())
+        self.assertEqual(self.loop.read_text(encoding="utf8"), current)
+        self.assertIn("files-current", self.check())
+        self.uninstall()
+        self.assertEqual(self.loop.read_text(encoding="utf8"), self.clean)
 
     def test_incompatible_loop_or_foreign_hook_is_untouched(self):
         self.loop.write_text("// moved API\n")
@@ -173,8 +276,7 @@ class Launcher(unittest.TestCase):
     def test_core_modules_uninstall_without_backup_restores_loop_and_warns(self):
         cm = self.write_core_modules(include_loop=True)
         self.assertIn("installed", self.apply())
-        for bak in self.backup.glob("core-modules.json.*.bak"):
-            bak.unlink()
+        self.backup = self.base / "empty-backup"
         out = self.uninstall()
         self.assertIn("uninstalled", out)
         self.assertIn("warning:", out)
@@ -272,8 +374,10 @@ class Launcher(unittest.TestCase):
         self.assertEqual(info["effective"], False)
 
         self.write_core_modules(include_loop=False, include_hook=False)
-        self.hook.unlink()
-        info = inspect_host(self.app)
+        from unittest.mock import patch
+        original = Path.is_file
+        with patch.object(Path, "is_file", lambda path: False if path == self.hook else original(path)):
+            info = inspect_host(self.app)
         self.assertEqual(info["loop_patched"], True)
         self.assertEqual(info["hook_present"], False)
         self.assertEqual(info["core_modules_shadows_loop"], False)

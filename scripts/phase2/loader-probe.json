@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "startup_incremental_index": false,
+  "repo_root": "probe-only",
+  "store_root": "probe-only",
+  "max_session_records": 20,
+  "max_native_tokens": 0
+}

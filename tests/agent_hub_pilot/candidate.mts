@@ -31,7 +31,7 @@ const protocol = new URL('./protocol_fixture.mts', import.meta.url).href;
 const js = stripTypeScriptTypes(candidateSource('memory_palace_hook.ts'))
   .replace("'../protocol/open-responses/context.ts'", JSON.stringify(protocol))
   .replace("'./markers.ts'", JSON.stringify(protocol));
-export const { applyMemoryPalaceHook } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+export const { applyMemoryPalaceHook, checkMemoryPalaceRequest, prepareMemoryPalaceTools, observeMemoryPalaceResponse } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
 
 export function pilotConfig(store: string, window = {
   recent_window_turns: 10, prune_chunk_size: 6, always_prune: true,

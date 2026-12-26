@@ -48,8 +48,17 @@ if($env:TEST_TARGET){
             env=env, timeout=20, encoding="utf-8-sig"))
 
     def cli(self, action, expected=0):
-        args = [sys.executable, "-B", test_single_user.CLI, "--app", self.host.app,
-                "--backup-dir", self.host.backup, action]
+        # The .lnk fixtures target an empty EXE. Stub only the Node probe in this
+        # subprocess. The actual loader chain is exercised by loader-probe.mjs.
+        entry = (
+            "import sys; "
+            "sys.path.insert(0, sys.argv.pop(1)); import coopanion; "
+            "coopanion.runtime_command = lambda app: ['fixture']; "
+            "coopanion.probe_runtime = lambda app, command: None; "
+            "raise SystemExit(coopanion.main())"
+        )
+        args = [sys.executable, "-B", "-c", entry, test_single_user.CLI.parent,
+                "--app", self.host.app, "--backup-dir", self.host.backup, action]
         for folder in self.directories:
             args.extend(["--shortcut-dir", folder])
         reply = subprocess.run(args, capture_output=True, text=True, timeout=30)

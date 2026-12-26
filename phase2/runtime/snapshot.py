@@ -97,6 +97,21 @@ class Snapshot:
             return self.state
         return json.loads((self.index / "sync.json").read_bytes())
 
+    def matches_owner(self, expected: str | None) -> bool:
+        """Verify this exact generation before reading any personal records."""
+        if expected is not None and (not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected)):
+            return False
+        try:
+            check_path(self.index / "sync.json")
+            state = self.watermarks()
+            return (isinstance(state, dict) and self.state["schema"] == 2
+                    and state.get("generation") == self.generation
+                    and Path(state["store"]) == self.store and Path(state["corpus"]) == self.corpus
+                    and state.get("owner") == expected
+                    and (expected is not None or not state.get("history_file")))
+        except (KeyError, TypeError, OSError, ValueError):
+            return False
+
     def verify(self) -> str:
         """Explicit offline check. No reader or startup path computes export hashes."""
         import sqlite3
@@ -127,9 +142,9 @@ class Snapshot:
                 sha.update(hashlib.file_digest(stream, "sha256").digest())
         return sha.hexdigest()
 
-    def publish(self, items, previous: Snapshot | None) -> None:
+    def publish(self, items, previous: Snapshot | None, *, notes=None) -> None:
         """The only commit point is replacement of the small CURRENT envelope."""
-        build_query_index(self.index, self.data, items)
+        build_query_index(self.index, self.data, items, notes=notes)
         record = {"schema": 2, "generation": self.generation,
                   "previous": previous.generation if previous else None,
                   "corpus": str(self.corpus), "store": str(self.store),

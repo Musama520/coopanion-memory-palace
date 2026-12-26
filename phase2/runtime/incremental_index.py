@@ -175,7 +175,7 @@ def _export(snapshot: Snapshot, messages, chunks, audit: NormalizationAudit):
 
 
 def _sync(root, corpus, store, date_from, date_to, exclude_run, strict, chunk_turns, force,
-          private_peer, history):
+          private_peer, history, workspace_markdown):
     owner = sha256(private_peer.encode()).hexdigest() if private_peer else None
     history_stamp = _fingerprint(history) if history else None
     if history and not history_stamp:
@@ -208,7 +208,11 @@ def _sync(root, corpus, store, date_from, date_to, exclude_run, strict, chunk_tu
         if any(fp and not runs[name].get(file) for file, fp in old.get("runs", {}).get(name, {}).items()):
             raise OSError("a previously indexed source file disappeared")
 
+    from phase2.runtime.workspace_notes import collect_notes
+    notes = collect_notes(workspace_markdown)
     state = {
+        "workspace_files": {key: note[0] for key, note in notes.items()},
+        "calendar_version": 1,
         "owner": owner, "history_file": str(history) if history else None, "history_stamp": history_stamp,
         "runs_root": str(root), "runs": runs, "strict_allowlist": strict, "chunk_turns": chunk_turns,
         "folder_date_from": date_from.isoformat() if date_from else None,
@@ -251,7 +255,7 @@ def _sync(root, corpus, store, date_from, date_to, exclude_run, strict, chunk_tu
     items = _export(candidate, messages, chunks, audit)
     if _scan(root, date_from, date_to, exclude_run) != runs:
         raise OSError("source changed during rebuild")
-    candidate.publish(items, current)
+    candidate.publish(items, current, notes=notes)
     return {"status": "rebuilt", "run_count": len(runs), "reused_runs": 0,
             "message_count": len(messages), "chunk_count": len(chunks),
             "written_memories": len(chunks), "unchanged_memories": 0, "deleted_memories": 0,
@@ -265,12 +269,15 @@ def sync_incremental_index(
     exclude_run: str | None = None, strict_allowlist: bool = True, chunk_turns: int = 3,
     state_path: str | Path | None = None, force_rebuild: bool = False,
     private_peer: str | None = None, history_messages: Path | None = None,
+    workspace_markdown: dict | None = None,
 ) -> dict:
     """Scan source metadata once when unchanged. Recheck only after a rebuild."""
     started = perf_counter()
     if private_peer is not None and (not isinstance(private_peer, str) or not private_peer.startswith("private:")
                                      or not private_peer[8:].strip()):
         raise ValueError("invalid personal peer")
+    if workspace_markdown and not private_peer:
+        raise ValueError("workspace notes require a private owner")
     if history_messages is not None and (not private_peer or not history_messages.is_absolute()):
         raise ValueError("invalid personal history")
     if (state_path is not None or type(force_rebuild) is not bool or type(chunk_turns) is not int or chunk_turns < 1
@@ -286,7 +293,8 @@ def sync_incremental_index(
     try:
         with build_lock(store):
             result = _sync(root, corpus, store, folder_date_from, folder_date_to, exclude_run,
-                           strict_allowlist, chunk_turns, force_rebuild, private_peer, history_messages)
+                           strict_allowlist, chunk_turns, force_rebuild, private_peer, history_messages,
+                           workspace_markdown)
     except WriterBusy:
         result = {"status": "skipped_locked"}
     return {**result, "elapsed_ms": round((perf_counter() - started) * 1000, 2)}

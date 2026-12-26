@@ -35,6 +35,7 @@ def main(argv=None) -> int:
             profile["private_peer"] = settings["private_peer"]
             if not profile["private_peer"]:
                 raise ValueError("missing private peer")
+            profile["workspace_markdown"] = settings.get("workspace_markdown")
             if "history_messages" in settings:
                 profile["history_messages"] = Path(settings["history_messages"])
         result = sync_incremental_index(

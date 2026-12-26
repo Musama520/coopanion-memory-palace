@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+import hashlib
+import sqlite3
+import math
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -11,8 +15,7 @@ import sys
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
-if str(REPO) not in sys.path:
-    sys.path.insert(0, str(REPO))
+sys.path[:0] = [str(REPO), str(REPO / "src")]
 
 from phase2.runtime.snapshot import CURRENT, current_snapshot  # noqa: E402
 from scripts.phase2.coopanion import inspect_host  # noqa: E402
@@ -22,6 +25,18 @@ ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 DEFAULT_DAYS = 7
 DEFAULT_CACHE_DISCOUNT = 0.1
 DEFAULT_PEAK_THRESHOLD = 150_000
+# Log inputs are untrusted. Only display the request Hook's fixed diagnostic vocabulary.
+RECALL_REASONS = frozenset({
+    'passed', 'pruned_turn_salvage', 'workspace_note', 'date_ordinal', 'date_recap', 'date_topic',
+    'date_no_match', 'date_invalid', 'date_index_unavailable', 'no_hits_after_dedup',
+    'missing_source_pointers', 'empty_query_or_corpus', 'no_query_terms',
+    'missing_numeric_or_quantity_evidence', 'missing_target_attribute', 'missing_subject_entity',
+    'no_literal_evidence', 'no_specific_term_in_corpus', 'filtered_by_coverage_or_score_gate',
+    'below_relevance_threshold', 'insufficient_retrieval_intent', 'no_hits_within_budget',
+    'store_provenance_mismatch', 'owner_mismatch', 'missing_store', 'offline_rebuild_required',
+    'invalid_json', 'bridge_error', 'unverified_event', 'bridge_unavailable', 'bridge_invalid_result',
+    'unknown', 'no_query',
+})
 
 
 def _parse_iso_date(raw: str, label: str) -> date:
@@ -72,14 +87,15 @@ def _first_number(objs: tuple[Any, ...], paths: tuple[str, ...]) -> float | None
             val = _dig(obj, path)
             if val is None or isinstance(val, bool):
                 continue
-            if isinstance(val, (int, float)):
+            if isinstance(val, (int, float)) and math.isfinite(val):
                 return float(val)
             if isinstance(val, str):
                 text = val.strip()
                 if not text:
                     continue
                 try:
-                    return float(text)
+                    if math.isfinite(number := float(text)):
+                        return number
                 except ValueError:
                     continue
     return None
@@ -111,21 +127,32 @@ def _resolve_config_path(config: Path | None) -> Path | None:
     return None
 
 
-def _read_config_paths(config_path: Path | None) -> dict[str, Path | None]:
-    # 仅读取目录路径字段，绝不读取或透出 private_peer 等敏感配置。
-    out: dict[str, Path | None] = {"runs_root": None, "store_root": None, "usage_path": None}
-    if config_path is None or not config_path.is_file():
+def _read_config_paths(config_path: Path | None) -> dict[str, Any]:
+    # Keep only paths, activation state and a local digest. Never emit the peer or its digest.
+    out: dict[str, Any] = dict(runs_root=None, store_root=None, usage_path=None, corpus_root=None,
+                               enabled=None, owner=None, invalid=False)
+    if config_path is None:
         return out
     try:
         data = json.loads(config_path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return out
+    except (OSError, ValueError):
+        data = None
     if not isinstance(data, dict):
+        out["invalid"] = True
         return out
-    for key in ("runs_root", "store_root", "usage_path"):
+    for key in ("runs_root", "store_root", "usage_path", "corpus_root"):
         val = data.get(key)
         if isinstance(val, str) and val.strip():
             out[key] = Path(val)
+    if isinstance(data.get("corpus_messages_path"), str):
+        out["corpus_root"] = Path(data["corpus_messages_path"]).parent
+    out["enabled"] = data.get("enabled") if type(data.get("enabled")) is bool else None
+    peer = data.get("private_peer")
+    if isinstance(peer, str) and re.fullmatch(r"private:\S+", peer):
+        out["owner"] = hashlib.sha256(peer.encode()).hexdigest()
+    elif "private_peer" in data or "history_messages" in data:
+        out["invalid"] = True
+        out["owner"] = "invalid"
     return out
 
 
@@ -141,59 +168,116 @@ def _discover_disk_runs(runs_root: Path | None) -> list[str]:
 
 def _scan_latest_run_log(runs_root: Path | None, latest_run: str | None) -> dict[str, Any]:
     stats = {
-        "log_present": False,
-        "hook_total": 0,
-        "hook_injected": 0,
-        "hook_prune_only": 0,
-        "startup_sync": 0,
-        "startup_result": 0,
-        "session_guard": 0,
-        "handoff": 0,
-        "malformed_lines": 0,
+        "log_present": False, "hook_total": 0, "hook_injected": 0, "hook_prune_only": 0,
+        "startup_sync": 0, "startup_result": 0, "session_guard": 0, "handoff": 0,
+        "malformed_lines": 0, "request_total": 0, "fold_only": 0, "blocked": 0,
+        "measured_requests": 0, "last_input_estimate": None,
+        "window_shifts": 0, "warm_requests": 0, "carried_tokens": 0,
+        "lookup_pending": 0, "lookup_hints": 0, "feedback_decisions": {},
+        "last_mode": None, "defaults_used": 0, "owner_mismatches": 0, "bridge_errors": 0,
+        "near_limit": 0, "checked_rounds": set(), "debug_rounds": set(), "recall_reasons": {},
     }
     if runs_root is None or not latest_run:
         return stats
-    log_path = runs_root / latest_run / "log.jsonl"
-    if not log_path.is_file():
-        return stats
-    stats["log_present"] = True
-    try:
-        with log_path.open("r", encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    entry = json.loads(text)
-                except json.JSONDecodeError:
-                    stats["malformed_lines"] += 1
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                event = _first_str((entry,), ("event", "meta.event", "data.event")) or ""
-                if event == "memory_palace_hook":
-                    stats["hook_total"] += 1
-                    injected_chars = _first_number(
-                        (entry,), ("data.injectedChars", "injectedChars", "data.injected_chars", "injected_chars")
-                    )
-                    prune_only = _dig(entry, "data.pruneOnly")
-                    if prune_only is None:
-                        prune_only = entry.get("pruneOnly")
-                    if (injected_chars or 0) > 0:
-                        stats["hook_injected"] += 1
-                    elif bool(prune_only) or (injected_chars or 0) == 0:
-                        stats["hook_prune_only"] += 1
-                elif event == "memory_palace_startup_sync":
-                    stats["startup_sync"] += 1
-                elif event == "memory_palace_startup_result":
-                    stats["startup_result"] += 1
-                elif event == "memory_palace_session_guard":
-                    stats["session_guard"] += 1
-                elif event in ("handoff", "context_handoff", "session_handoff"):
-                    stats["handoff"] += 1
-    except OSError:
-        stats["log_present"] = False
+    folder = runs_root / latest_run
+    # Runlog rotates log.jsonl to log.1.jsonl. Keep round evidence across the boundary.
+    for name in ("log.1.jsonl", "log.jsonl"):
+        path = folder / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            with path.open("r", encoding="utf-8-sig", errors="replace") as stream:
+                stats["log_present"] = True
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        stats["malformed_lines"] += 1
+                        continue
+                    if isinstance(entry, dict) and entry.get("run") in (None, latest_run):
+                        _count_event(stats, entry)
+        except OSError:
+            stats["malformed_lines"] += 1
     return stats
+
+
+def _input_estimate(data, number):
+    """Keep only bounded numbers from a consistent, allowed pre-send estimate."""
+    parts = data.get("inputParts")
+    keys = ("tools", "system", "history", "handoff", "memory", "current", "other")
+    if not isinstance(parts, dict) or set(parts) != set(keys):
+        return None
+    total = data.get("estimatedInput")
+    tools, compacted, saved = (data.get(k) for k in ("toolCount", "compactedTools", "toolTokensSaved"))
+    if (any(type(n) is not int or not 0 <= n <= 100_000_000
+            for n in (total, tools, compacted, saved, *parts.values()))
+            or compacted > tools or sum(parts.values()) != total or (saved and not compacted)):
+        return None
+    return dict(round=number, estimated_input=total, input_parts={k: parts[k] for k in keys},
+                tool_count=tools, compacted_tools=compacted, tool_tokens_saved=saved)
+
+
+def _count_event(stats, entry):
+    event = _first_str((entry,), ("event", "meta.event", "data.event")) or ""
+    data = entry["data"] if isinstance(entry.get("data"), dict) else {}
+    number = data.get("round", entry.get("round"))
+    valid_round = type(number) is int and number > 0
+    if event == "memory_palace_request":
+        stats["request_total"] += 1
+        if "retrievalReason" in data:
+            reason = data["retrievalReason"]
+            if not isinstance(reason, str) or reason not in RECALL_REASONS:
+                reason = "unknown"
+            counts = stats["recall_reasons"]
+            counts[reason] = counts.get(reason, 0) + 1
+        mode = data.get("mode")
+        allowed = ("active", "disabled", "invalid_config", "config_unavailable", "hook_error")
+        stats["last_mode"] = mode if mode in allowed else "unknown"
+        if data.get("blocked") is True:
+            stats["blocked"] += 1
+        elif valid_round:
+            stats["checked_rounds"].add(number)
+            if mode == "active" and data.get("blocked") is False:
+                stats["window_shifts"] += int(data.get("windowShift") is True)
+                carried = data.get("carriedTokens")
+                if data.get("warmWindow") is True and type(carried) is int and 0 < carried <= 3600:
+                    stats["warm_requests"] += 1
+                    stats["carried_tokens"] += carried
+                if data.get("lookupPending") is True:
+                    stats["lookup_pending"] += 1
+                    stats["lookup_hints"] += int(data.get("lookupHint") is True)
+            estimate = _input_estimate(data, number)
+            if estimate and data.get("blocked") is False and mode == "active":
+                stats["measured_requests"] += 1
+                stats["last_input_estimate"] = estimate
+        if data.get("folded") and not data.get("prunedRecords") and not data.get("injectedChars"):
+            stats["fold_only"] += 1
+        stats["defaults_used"] += int(data.get("defaulted") is True)
+        stats["near_limit"] += int(data.get("nearLimit") is True)
+        stats["owner_mismatches"] += int(data.get("retrieval") == "owner_mismatch")
+        stats["bridge_errors"] += int(data.get("retrieval") == "bridge_error")
+    elif event == "memory_palace_feedback" and valid_round and type(data.get("hinted")) is bool:
+        # A call choice does not establish handler success or message delivery.
+        value = data.get("decision")
+        if value in ("reply_requested", "end_without_reply", "no_channel_call", "other_tool", "incomplete"):
+            counts = stats["feedback_decisions"]
+            counts[value] = counts.get(value, 0) + 1
+    elif event == "round" and valid_round and entry.get("level") in ("debug", "trace"):
+        stats["debug_rounds"].add(number)
+    elif event == "memory_palace_hook":
+        stats["hook_total"] += 1
+        injected = _first_number((entry,), ("data.injectedChars", "injectedChars", "data.injected_chars", "injected_chars"))
+        stats["hook_injected" if (injected or 0) > 0 else "hook_prune_only"] += 1
+    elif event == "memory_palace_startup_sync":
+        stats["startup_sync"] += 1
+    elif event == "memory_palace_startup_result":
+        stats["startup_result"] += 1
+    elif event == "memory_palace_session_guard":
+        stats["session_guard"] += 1
+    elif event in ("handoff", "context_handoff", "session_handoff"):
+        stats["handoff"] += 1
 
 
 def _resolve_usage_path(usage: Path | None, runs_root: Path | None, latest_run: str | None) -> Path | None:
@@ -254,16 +338,25 @@ def _parse_usage_row(row: dict[str, Any]) -> dict[str, Any]:
         ),
     )
 
-    if prompt is None and (cached is not None or cache_miss is not None):
-        prompt = (cached or 0.0) + (cache_miss or 0.0)
+    meters = _dig(row, "attempt.meters")
+    if isinstance(meters, dict):
+        # V2 top-level counters turn nullable measurements into zero. Trust the meters.
+        if "input" in meters:
+            prompt = _first_number((meters,), ("input",))
+        if "cachedInput" in meters or "uncachedInput" in meters:
+            cached = _first_number((meters,), ("cachedInput",))
+            cache_miss = _first_number((meters,), ("uncachedInput",))
+    if prompt is None and cached is not None and cache_miss is not None:
+        prompt = cached + cache_miss
     if cached is None and prompt is not None and cache_miss is not None:
-        cached = max(0.0, prompt - cache_miss)
-
+        cached = prompt - cache_miss
     prompt_val = max(0.0, prompt or 0.0)
-    cached_val = max(0.0, cached or 0.0)
-    if cached_val > prompt_val and prompt_val > 0:
-        cached_val = prompt_val
-    uncached_val = max(0.0, prompt_val - cached_val)
+    known = cached is not None and 0 <= cached <= prompt_val
+    cached_val = cached if known else 0.0
+    uncached_val = prompt_val - cached_val if known else 0.0
+    number = row.get("round")
+    number = number if type(number) is int and number > 0 else None
+    is_main = (number is not None or isinstance(row.get("sources"), dict)) and not str(row.get("role")).startswith("worlds.")
     output_val = max(0.0, output or 0.0)
 
     model = _first_str((row, attempt_obj, usage_obj), ("model",)) or "unknown"
@@ -276,7 +369,7 @@ def _parse_usage_row(row: dict[str, Any]) -> dict[str, Any]:
         "output": output_val,
         "model": model,
         "ts": ts_dt,
-        "run": run_id,
+        "run": run_id, "round": number, "main": is_main, "cache_known": known, "input_known": prompt is not None,
     }
 
 
@@ -308,7 +401,7 @@ def _aggregate_bucket(items: list[dict[str, Any]], cache_discount: float, peak_t
     calls = len(items)
     if calls == 0:
         return {
-            "calls": 0,
+            "calls": 0, "cache_unknown_calls": 0,
             "total_prompt": 0,
             "avg_prompt": 0.0,
             "total_cached": 0,
@@ -323,51 +416,80 @@ def _aggregate_bucket(items: list[dict[str, Any]], cache_discount: float, peak_t
             "total_output": 0,
         }
     total_prompt = sum(item["prompt"] for item in items)
+    unknown = sum(not item["cache_known"] for item in items)
     total_cached = sum(item["cached"] for item in items)
     total_uncached = sum(item["uncached"] for item in items)
     total_output = sum(item["output"] for item in items)
     total_eq = sum(item["uncached"] + cache_discount * item["cached"] for item in items)
-    cold_calls = sum(1 for item in items if (item["cached"] / item["prompt"]) < 0.5)
+    cold_calls = sum(1 for item in items if item["cache_known"] and item["cached"] / item["prompt"] < 0.5)
     peak_prompt = max(item["prompt"] for item in items)
     peak_over = sum(1 for item in items if item["prompt"] > peak_threshold)
     return {
-        "calls": calls,
+        "calls": calls, "cache_unknown_calls": unknown,
         "total_prompt": int(round(total_prompt)),
         "avg_prompt": round(total_prompt / calls, 1),
-        "total_cached": int(round(total_cached)),
-        "total_uncached": int(round(total_uncached)),
-        "cache_hit_rate_pct": round(100.0 * total_cached / total_prompt, 2) if total_prompt > 0 else 0.0,
-        "total_eq_10pct": round(total_eq, 1),
-        "avg_eq_10pct": round(total_eq / calls, 1),
+        "total_cached": None if unknown else int(round(total_cached)),
+        "total_uncached": None if unknown else int(round(total_uncached)),
+        "cache_hit_rate_pct": None if unknown else round(100.0 * total_cached / total_prompt, 2) if total_prompt > 0 else 0.0,
+        "total_eq_10pct": None if unknown else round(total_eq, 1),
+        "avg_eq_10pct": None if unknown else round(total_eq / calls, 1),
         "cold_calls": cold_calls,
-        "cold_share_pct": round(100.0 * cold_calls / calls, 2),
+        "cold_share_pct": None if unknown else round(100.0 * cold_calls / calls, 2),
         "peak_prompt": int(round(peak_prompt)),
         "peak_over_threshold_count": peak_over,
         "total_output": int(round(total_output)),
     }
 
 
-def _count_latest_run_usage_calls(
-    latest_run: str | None,
-    usage_path: Path | None,
-    usage_rows: list[dict[str, Any]],
-    runs_root: Path | None,
-) -> int:
+def _latest_main_usage(latest_run, usage_path, usage_rows, runs_root):
     if not latest_run:
-        return 0
-    per_run_usage = (runs_root / latest_run / "usage.jsonl") if runs_root is not None else None
-    if per_run_usage is not None and per_run_usage.is_file():
-        same_file = False
-        if usage_path is not None and usage_path.is_file():
-            try:
-                same_file = usage_path.resolve() == per_run_usage.resolve()
-            except OSError:
-                same_file = False
-        if same_file:
-            return sum(1 for r in usage_rows if r["prompt"] > 0 and (r["run"] in (None, latest_run)))
-        _, run_rows, _ = _read_usage_rows(per_run_usage)
-        return sum(1 for r in run_rows if r["prompt"] > 0 and (r["run"] in (None, latest_run)))
-    return sum(1 for r in usage_rows if r["prompt"] > 0 and r["run"] == latest_run)
+        return []
+    local = runs_root / latest_run / "usage.jsonl"
+    if local.is_file():
+        if usage_path != local:
+            _, usage_rows, _ = _read_usage_rows(local)
+        runs = (None, latest_run)
+    else:
+        runs = (latest_run,)
+    return [row for row in usage_rows if row["prompt"] > 0 and row["main"] and row["run"] in runs]
+
+
+def _check_coverage(stats, main, alerts, enabled):
+    checked = stats.pop("checked_rounds")
+    debug = stats.pop("debug_rounds")
+    # Provider retries share a round. Missing info logs alone cannot prove failure.
+    rounds = sorted({r["round"] for r in main if r["round"] is not None})
+    missing = []
+    for number in reversed(rounds[-5:]):
+        if number in checked:
+            break
+        missing.append(number)
+    stats["missing_recent_rounds"] = len(missing)
+    stats["checked_main_rounds"] = len(checked.intersection(rounds))
+
+    def alert(code, message, level="WARN"):
+        alerts.append({"level": level, "code": code, "message": message})
+
+    mode = stats["last_mode"]
+    if stats["blocked"]:
+        alert("request_blocked", "Input guard stopped a request before sending", "CRITICAL")
+    if stats["owner_mismatches"]:
+        alert("owner_mismatch", "Personal retrieval refused due to snapshot ownership", "CRITICAL")
+    if stats["defaults_used"]:
+        alert("guard_defaulted", "Invalid limits replaced with defaults")
+    if stats["near_limit"]:
+        alert("near_limit", "An input estimate reached 90% of the effective limit")
+    if stats["bridge_errors"]:
+        alert("bridge_error", "At least one local search was unavailable")
+    if enabled is False or mode == "disabled":
+        alert("hook_disabled", "Retrieval and history folding are disabled")
+    elif mode and mode != "active":
+        alert("hook_unavailable", "Latest request could not use the configured Hook", "CRITICAL")
+    elif missing and (set(missing).intersection(debug) or
+                      (len(missing) >= 2 and checked and min(checked) < min(missing))):
+        alert("silent_hook_failure", "Recent main rounds lack matching pre-send checks", "CRITICAL")
+    elif not stats["request_total"] or missing or not stats["checked_main_rounds"]:
+        alert("runtime_unverified", "No matching recent main request evidence, or log coverage is incomplete")
 
 
 def _extract_indexed_runs(watermarks: dict[str, Any]) -> set[str]:
@@ -396,7 +518,7 @@ def _watermark_date(watermarks: dict[str, Any], key: str) -> str | None:
     return None
 
 
-def _inspect_index_freshness(store_root: Path | None, disk_runs: list[str]) -> dict[str, Any]:
+def _inspect_index_freshness(store_root: Path | None, disk_runs: list[str], owner=None, corpus=None) -> dict[str, Any]:
     latest_disk_run = disk_runs[-1] if disk_runs else None
     result: dict[str, Any] = {
         "store_configured": store_root is not None,
@@ -416,7 +538,7 @@ def _inspect_index_freshness(store_root: Path | None, disk_runs: list[str]) -> d
     if store_root is None or not store_root.exists():
         return result
     try:
-        snapshot = current_snapshot(store_root)
+        snapshot = current_snapshot(store_root, corpus)
     except (ValueError, OSError, json.JSONDecodeError):
         result["error"] = "invalid_snapshot"
         return result
@@ -424,8 +546,25 @@ def _inspect_index_freshness(store_root: Path | None, disk_runs: list[str]) -> d
         return result
     result["snapshot_present"] = True
     result["generation"] = snapshot.generation
-    result["chunk_count"] = int(snapshot.state.get("chunk_count", 0))
-    result["message_count"] = int(snapshot.state.get("message_count", 0))
+    if snapshot.state.get("schema") != 2 or not snapshot.database.is_file():
+        result["error"] = "database_unavailable"
+        return result
+    if not snapshot.matches_owner(owner):
+        result["error"] = "owner_mismatch"
+        return result
+    try:
+        result["chunk_count"] = int(snapshot.state.get("chunk_count", 0))
+        result["message_count"] = int(snapshot.state.get("message_count", 0))
+        with closing(sqlite3.connect(snapshot.database.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            meta = db.execute("SELECT size,avg_length FROM corpus LIMIT 1").fetchone()
+            if not meta or meta[0] != result["chunk_count"]:
+                raise ValueError("index generation mismatch")
+            db.execute("SELECT id,item,sources FROM docs LIMIT 0")
+            db.execute("SELECT term,id FROM posting LIMIT 0")
+            db.execute("SELECT term,n FROM frequency LIMIT 0")
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        result["error"] = "database_unavailable"
+        return result
     pointer = store_root / CURRENT
     try:
         if pointer.is_file():
@@ -541,6 +680,10 @@ def build_health_report(
                     "message": "Memory Palace Hook is not effective on host",
                 })
 
+    if not host_info["app_present"]:
+        alerts.append({"level": "WARN", "code": "host_unverified", "message": "No host installation inspected"})
+    if cfg_paths["invalid"]:
+        alerts.append({"level": "WARN", "code": "invalid_config", "message": "Invalid or unavailable configuration"})
     disk_runs = _discover_disk_runs(effective_runs_root)
     latest_run = disk_runs[-1] if disk_runs else None
     latest_log = _scan_latest_run_log(effective_runs_root, latest_run)
@@ -548,31 +691,28 @@ def build_health_report(
     # 2. Token 与 Prompt Cache 统计
     usage_path = _resolve_usage_path(effective_usage_hint, effective_runs_root, latest_run)
     usage_present, all_usage_rows, usage_malformed = _read_usage_rows(usage_path)
-    latest_run_usage_calls = _count_latest_run_usage_calls(
-        latest_run, usage_path, all_usage_rows, effective_runs_root
-    )
-
-    if latest_run and latest_run_usage_calls > 0 and latest_log["hook_total"] == 0:
-        alerts.append({
-            "level": "CRITICAL",
-            "code": "silent_hook_failure",
-            "message": f"Latest run {latest_run} has {latest_run_usage_calls} usage calls but 0 memory_palace_hook events",
-        })
+    main = _latest_main_usage(latest_run, usage_path, all_usage_rows, effective_runs_root)
+    latest_run_usage_calls = len(main)
+    _check_coverage(latest_log, main, alerts, cfg_paths["enabled"])
 
     model_filter = model.strip().lower() if isinstance(model, str) and model.strip() else None
     filtered_nonzero: list[dict[str, Any]] = []
     zero_token_calls = 0
+    unknown_input_calls = 0
     for row in all_usage_rows:
         if since_date or until_date:
             ts_dt = row["ts"]
             if ts_dt is None:
                 continue
-            row_day = ts_dt.date()
+            row_day = ts_dt.astimezone(ref_now.tzinfo).date() if ts_dt.tzinfo else ts_dt.date()
             if since_date and row_day < since_date:
                 continue
             if until_date and row_day > until_date:
                 continue
         if model_filter and row["model"].lower() != model_filter:
+            continue
+        if not row["input_known"]:
+            unknown_input_calls += 1
             continue
         if row["prompt"] <= 0:
             zero_token_calls += 1
@@ -590,7 +730,7 @@ def build_health_report(
     usage_section: dict[str, Any] = {
         "source_present": usage_present,
         "malformed_lines": usage_malformed,
-        "zero_token_calls": zero_token_calls,
+        "zero_token_calls": zero_token_calls, "unknown_input_calls": unknown_input_calls,
         "filter": {
             "days": days,
             "since": since_date.isoformat() if since_date else None,
@@ -604,10 +744,13 @@ def build_health_report(
     }
 
     # 3. 索引新鲜度检查
-    index_section = _inspect_index_freshness(effective_store_root, disk_runs)
+    if usage_summary["peak_over_threshold_count"]:
+        alerts.append({"level": "CRITICAL", "code": "input_peak",
+                       "message": f"Measured input exceeded {peak_threshold} tokens in the selected period"})
+    index_section = _inspect_index_freshness(effective_store_root, disk_runs, cfg_paths["owner"], cfg_paths["corpus_root"])
     if index_section["error"]:
         alerts.append({
-            "level": "WARN",
+            "level": "CRITICAL",
             "code": "index_invalid",
             "message": f"Index snapshot check failed: {index_section['error']}",
         })
@@ -658,7 +801,7 @@ def _format_text(report: dict[str, Any]) -> str:
     lines.append("== 1. Host & Hook Health ==")
     if host["app_present"]:
         lines.append(
-            f"  version={host['version']} effective={host['effective']} "
+            f"  version={host['version']} disk_effective={host['effective']} "
             f"loop_patched={host['loop_patched']} hook_present={host['hook_present']} "
             f"core_modules_present={host['core_modules_present']} "
             f"core_modules_shadows_loop={host['core_modules_shadows_loop']}"
@@ -668,11 +811,30 @@ def _format_text(report: dict[str, Any]) -> str:
     if host["latest_run"]:
         lines.append(
             f"  latest_run={host['latest_run']} usage_calls={host['latest_run_usage_calls']} "
+            f"checks={latest_log['request_total']} fold_only={latest_log['fold_only']} "
+            f"blocked={latest_log['blocked']} missing_recent={latest_log['missing_recent_rounds']} "
             f"hook={latest_log['hook_total']} (injected={latest_log['hook_injected']}, "
             f"pruneOnly={latest_log['hook_prune_only']}) "
             f"startup_sync={latest_log['startup_sync']} startup_result={latest_log['startup_result']} "
             f"session_guard={latest_log['session_guard']} handoff={latest_log['handoff']}"
         )
+        if view := latest_log.get("last_input_estimate"):
+            parts = " ".join(f"{k}={v}" for k, v in view["input_parts"].items())
+            lines.append(f"  local estimate round={view['round']} total={view['estimated_input']} {parts} "
+                         f"compact={view['compacted_tools']}/{view['tool_count']} saved~{view['tool_tokens_saved']}")
+        if latest_log["warm_requests"] or latest_log["window_shifts"] or latest_log["lookup_pending"]:
+            lines.append(
+                f"  shifts={latest_log['window_shifts']} extended_requests={latest_log['warm_requests']} "
+                f"estimated_extra={latest_log['carried_tokens']} "
+                f"lookup_hints={latest_log['lookup_hints']}/{latest_log['lookup_pending']}"
+            )
+        if latest_log["feedback_decisions"]:
+            lines.append("  follow-up choices (not receipts) " + " ".join(
+                f"{k}={v}" for k, v in sorted(latest_log["feedback_decisions"].items())
+            ))
+        if latest_log.get("recall_reasons"):
+            reasons = sorted(latest_log["recall_reasons"].items())
+            lines.append("  recall " + " ".join(f"{key}={count}" for key, count in reasons))
     else:
         lines.append("  latest_run=None")
 
@@ -688,6 +850,7 @@ def _format_text(report: dict[str, Any]) -> str:
     else:
         lines.append(
             f"  calls={usage['calls']} zero_token_calls={usage['zero_token_calls']} "
+            f"input_unknown={usage['unknown_input_calls']} cache_unknown={usage['cache_unknown_calls']} "
             f"total_prompt={usage['total_prompt']} avg_prompt={usage['avg_prompt']} "
             f"total_cached={usage['total_cached']} total_uncached={usage['total_uncached']}"
         )

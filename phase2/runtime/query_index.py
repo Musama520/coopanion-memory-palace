@@ -16,7 +16,8 @@ from phase2.runtime.context_filter import (
 DATABASE = "search.sqlite3"
 
 
-def build_query_index(index: Path, data: Path, items: list[MemoryItem]):
+def build_query_index(index: Path, data: Path, items: list[MemoryItem], *, notes=None):
+    from phase2.runtime.calendar_lookup import build_calendar
     pointers = build_pointer_index(index / INDEX_META_NAME, data / "messages.jsonl")
     with closing(sqlite3.connect(index / DATABASE)) as db, db:
         db.executescript("""
@@ -25,6 +26,9 @@ def build_query_index(index: Path, data: Path, items: list[MemoryItem]):
             CREATE TABLE frequency(term TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID;
             CREATE TABLE corpus(size INTEGER, avg_length REAL);
         """)
+        from phase2.runtime.workspace_notes import index_notes
+        index_notes(db, notes or {})
+        build_calendar(db, data / "messages.jsonl", items)
         total = 0
         for ordinal, item in enumerate(items, 1):
             source = pointers.memories[item.memory_id]

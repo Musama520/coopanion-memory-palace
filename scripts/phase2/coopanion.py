@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,6 +18,12 @@ CORE_LOOP_KEY = "build/cortico/src/core/loop.ts"
 CORE_HOOK_KEY = "build/cortico/src/core/memory_palace_hook.ts"
 # Recognize only previous releases of our own runtime file, ignoring CRLF.
 OLD_HOOKS = (
+    "137cf6018cfc2571d1152fac3038e3fcfa327e01",  # v0.2.5 / 0.2.31
+    "5a5e3063d5f712d8e0c33abec6eb0b091d30ed0f",  # v0.2.5 first candidate
+    "eee044ca12d5b5710baee25645074a6634c733a9",  # v0.2.4
+    "d971d849d20711a832cae67341d3ba1aafe61686",  # v0.2.3
+    "1b4c2cb5b04389d52611ee98d7d12a2beee52441",  # v0.2.2
+    "473b615fe5f24c1576c324f54a2242f9feafd899",
     "54584f7e6d47210c980deffa21c94915b2a3129e",
     "a297c4d",
     "baca949",
@@ -41,6 +48,7 @@ def _find_core_modules_backup(backup_dir, version, current_data):
         return None
     pattern = f"{CORE_MODULES_REL.name}.coopanion-{version}-*.bak"
     candidates = sorted(backup_dir.glob(pattern), key=lambda p: p.name, reverse=True)
+    matched = None
     for candidate in candidates:
         try:
             raw = candidate.read_bytes()
@@ -51,12 +59,13 @@ def _find_core_modules_backup(backup_dir, version, current_data):
             continue
         if CORE_LOOP_KEY not in bak_data["sources"]:
             continue
-        if bak_data.get("packages") != current_data.get("packages"):
-            continue
         stripped = {k: v for k, v in bak_data["sources"].items() if k not in (CORE_LOOP_KEY, CORE_HOOK_KEY)}
-        if stripped == current_data["sources"]:
-            return raw
-    return None
+        if {**bak_data, "sources": stripped} != current_data:
+            continue
+        if matched is not None and matched != raw:
+            return None  # two plausible originals: never guess from modification time
+        matched = raw
+    return matched
 
 
 def inspect_host(app):
@@ -72,6 +81,13 @@ def inspect_host(app):
     loop_text = loop.read_text(encoding="utf8") if loop.is_file() else ""
     loop_patched = (
         loop_text.count("await applyMemoryPalaceHook(") == 1
+        and loop_text.count("if (!checkMemoryPalaceRequest(") == 1
+        and loop_text.count("prepareMemoryPalaceTools(perRound, mpAudit)") == 1
+        and loop_text.count("const memorySearch: MemorySearch = {};") == 1
+        and loop_text.count("memorySearch.tool?.name === call.name") == 1
+        and loop_text.count("observeMemoryPalaceResponse(mpAudit,") == 1
+        and loop_text.count("request: { round: roundNo, schemas, hardTokens: () => this.d.context.hardTokens() }") == 1
+        and loop_text.count("responseRequest(spec, requestOutbound, requestSchemas)") == 1
         and loop_text.count("from './memory_palace_hook.ts'") == 1
     )
     hook_present = hook.is_file()
@@ -93,21 +109,69 @@ def inspect_host(app):
 
 
 def _loop_previous_variants(new):
-    """Known earlier call-site shapes so in-place upgrades and uninstalls stay lossless."""
+    """Known earlier call-site shapes, including v0.2.1 without the request gate."""
+    v025 = new.replace("MEMORY_SEARCH_SCHEMA, type MemorySearch, ", "")
+    v025 = v025.replace("        memorySearch,\n", "")
+    v025 = v025.replace("      const perRound = memorySearch.tool ? [...schemas, MEMORY_SEARCH_SCHEMA] : schemas;\n", "")
+    v025 = v025.replace("prepareMemoryPalaceTools(perRound,", "prepareMemoryPalaceTools(schemas,")
+    v024 = v025.replace("observeMemoryPalaceResponse, ", "")
+    v024 = v024.replace("        request: { round: roundNo, schemas, hardTokens: () => this.d.context.hardTokens() },\n", "")
+    v023 = v024.replace("prepareMemoryPalaceTools, ", "")
+    v023 = v023.replace("      const requestSchemas = prepareMemoryPalaceTools(schemas, mpAudit);\n", "")
+    v023 = v023.replace("schemas: requestSchemas,", "schemas,")
+    v023 = v023.replace("responseRequest(spec, requestOutbound, requestSchemas)",
+                        "responseRequest(spec, requestOutbound, schemas)")
+    previous = v023.replace("checkMemoryPalaceRequest, ", "")
+    previous = previous.replace("      const mpAudit = {};\n", "")
+    previous = previous.replace("        audit: mpAudit, deferGuard: true,\n", "")
+    previous = re.sub(r"(?ms)^      if \(!checkMemoryPalaceRequest\(.*?^      }\n", "", previous)
     variants = []
-    without_handoff = new.replace(
-        "        log, store: this.d.store, runId: (this.d.transcript as unknown as { run?: string } | undefined)?.run,\n"
-        "        requestHandoff: () => this.requestContextHandoff(),\n",
-        "        log, store: this.d.store, runId: (this.d.transcript as unknown as { run?: string } | undefined)?.run,\n",
-    )
-    for cand in (
-        without_handoff,
-        without_handoff.replace("log, store: this.d.store, runId:", "log, runId:"),
-        new.replace("log, store: this.d.store, runId:", "log, runId:"),
-    ):
-        if cand != new and cand not in variants:
-            variants.append(cand)
+    for version in (new, v025, v024, v023, previous):
+        no_handoff = version.replace("        requestHandoff: () => this.requestContextHandoff(),\n", "")
+        for block in (version, no_handoff):
+            for candidate in (block, block.replace("log, store: this.d.store, runId:", "log, runId:")):
+                if candidate != new and candidate not in variants:
+                    variants.append(candidate)
     return variants
+
+
+def runtime_command(app):
+    """Check the entry points before changing a launchable installation."""
+    resources = app / "resources/app"
+    boot = resources / "core/boot.ts"
+    launcher = resources / "app/core-host.cjs"
+    loader = resources / "core/modules.mjs"
+    if not any(p.exists() for p in (boot, launcher, loader, app / "Coopanion.exe")):
+        return None  # unpacked source fragments only, never a launchable host
+    if not boot.is_file() or not launcher.is_file() or not (resources / "node_modules/tsx/dist/loader.mjs").is_file():
+        raise ValueError("runtime entry or tsx unavailable")
+    host_text = launcher.read_text(encoding="utf8")
+    if not re.search(r"""'--import',\s*'tsx'""", host_text) or "'runtime.ts'" not in boot.read_text(encoding="utf8"):
+        raise ValueError("runtime entry changed")
+    node = shutil.which("node")
+    if not node:
+        raise ValueError("runtime probe needs Node.js on PATH")
+    cmd = [node, "--import", "tsx"]
+    if (resources / CORE_MODULES_REL).is_file():
+        if not loader.is_file() or "'modules.mjs'" not in host_text:
+            raise ValueError("runtime module loader unavailable")
+        cmd.extend(["--import", loader.as_uri()])
+    return cmd + ["--input-type=module", "-"]
+
+
+def probe_runtime(app, command):
+    """Use the installed loaders but never enter boot.ts or read the user's settings."""
+    here = Path(__file__).resolve().parent
+    env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "TEMP", "TMP", "PATHEXT") if key in os.environ}
+    env.update(MP_P2_HOOK_CONFIG=str(here / "loader-probe.json"), TSX_DISABLE_CACHE="1")
+    try:
+        proc = subprocess.run(command, input=(here / "loader-probe.mjs").read_bytes(),
+                              cwd=app / "resources/app", env=env, timeout=12, capture_output=True,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("runtime probe unavailable or timed out") from exc
+    if proc.returncode or proc.stdout.strip() != b"MP_RUNTIME_OK":
+        raise ValueError("runtime probe failed (Node/tsx, module resolution or main loop contract)")
 
 
 def plan(app, uninstall=False, backup_dir=None):
@@ -148,8 +212,8 @@ def plan(app, uninstall=False, backup_dir=None):
     marker = "    markMemoryPeer(ref, e);\n"
     migrating = marker in content
     if migrating:
-        content = content.replace("import { applyMemoryPalaceHook, markMemoryPeer } from './memory_palace_hook.ts';",
-                                  "import { applyMemoryPalaceHook } from './memory_palace_hook.ts';", 1)
+        content = content.replace("applyMemoryPalaceHook, markMemoryPeer } from './memory_palace_hook.ts';",
+                                  "applyMemoryPalaceHook } from './memory_palace_hook.ts';", 1)
         tags = "    if (e.tags?.length) ref.tags = e.tags;"
         content = content.replace(marker + tags, tags, 1)
     if "markMemoryPeer" in content:
@@ -176,7 +240,10 @@ def plan(app, uninstall=False, backup_dir=None):
             raise ValueError("host API changed")
         content = content.replace(old, new, 1)
     expected = 0 if uninstall else 1
-    if (content.count("await applyMemoryPalaceHook(") != expected
+    if (content.count("const memorySearch: MemorySearch = {};") != expected
+            or content.count("memorySearch.tool?.name === call.name") != expected
+            or content.count("observeMemoryPalaceResponse(mpAudit,") != expected
+            or content.count("await applyMemoryPalaceHook(") != expected
             or content.count("from './memory_palace_hook.ts'") != expected):
         raise ValueError("ambiguous host")
     updated = content.replace("\n", "\r\n" if b"\r\n" in original else "\n").encode("utf8")
@@ -245,6 +312,8 @@ def main():
 
     def shortcuts(restore):
         if sys.platform == "win32":
+            # Isolated Python does not add the script directory to sys.path.
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
             from win_shortcuts import update_shortcuts
             update_shortcuts(app, Path(__file__).resolve(), [p.absolute() for p in args.shortcut_dir],
                              args.backup_dir.resolve(), backup_file, restore)
@@ -258,15 +327,27 @@ def main():
         version, changes = plan(app, args.uninstall, backup_dir=args.backup_dir)
         if args.launch and not (app / "Coopanion.exe").is_file():
             raise ValueError("missing executable")
+        command = None if args.uninstall else runtime_command(app)
+        if args.launch and not command:
+            raise ValueError("runtime unavailable")
         if changes and not args.check:
+            originals = {path: path.read_bytes() if path.exists() else None for path, _ in changes}
+            if plan(app, args.uninstall, backup_dir=args.backup_dir) != (version, changes):
+                raise ValueError("host changed during preflight")
             for path, data in changes:
+                if (path.read_bytes() if path.exists() else None) != originals[path]:
+                    raise ValueError("host file changed during installation")
                 install(path, data, args.backup_dir, version)
             if plan(app, args.uninstall, backup_dir=args.backup_dir)[1]:
                 raise ValueError("verification failed")
-        status = "current"
+        runtime = "unverified"
+        if command and not (args.check and changes):
+            probe_runtime(app, command)
+            runtime = "passed"
+        status = "current" if runtime == "passed" else "files-current"
         if changes:
             status = "compatible" if args.check else "installed"
-        print(version, "uninstalled" if args.uninstall else status)
+        print(version, "uninstalled" if args.uninstall else f"{status} runtime={runtime}")
         if args.check:
             info = inspect_host(app)
             if info["core_modules_shadows_loop"]:
